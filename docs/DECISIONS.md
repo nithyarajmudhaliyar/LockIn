@@ -44,3 +44,12 @@
 - **Choice and reason:** Store all tables in a local SQLite file (`~/Library/Application Support/<AppName>/focus.db`) with `0600` permissions. Unlike JSON files, SQLite supports atomic transactions (`BEGIN IMMEDIATE`) and unique constraints (`request_id`) to prevent race conditions; unlike cloud databases, it is free and keeps 0 bytes on external servers.
 - **Consequences:** *Benefit:* Reliable concurrency handling, zero hosting cost, and offline-first privacy. *Cost:* No multi-device sync across macOS and mobile in v1.
 - **Revisit when:** Multi-device sync or shared accountability sessions are introduced in v2.
+
+## D06 — Lock v1 to Python (`pyobjc-framework-Cocoa` + `rumps` + stdlib `sqlite3`) and Google Chrome
+- **Date and owner:** 27 December 2026, Solo Developer
+- **Status:** Accepted
+- **Context:** Before starting Milestone 1 implementation, the desktop stack (Python vs. Swift/SwiftUI) and the single supported v1 browser (Google Chrome vs. Safari) needed to be locked in alongside the existing architectural decisions (`D01`, `D02`, `D05`) and the weighted decision matrix in `docs/TECH_STACK.md`.
+- **Alternatives:** (1) Swift + SwiftUI for the native macOS app; (2) Safari as the single v1 browser target.
+- **Choice and reason:** Lock v1 to **Python (`pyobjc-framework-Cocoa` + `rumps` + stdlib `sqlite3`)** and **Google Chrome**. In the weighted decision matrix (`docs/TECH_STACK.md`), Python (`4.15`) edges out Swift/SwiftUI (`4.05`) on v1 build speed, familiarity, and single-language simplicity while staying ₹0, 100% offline, and backed by stdlib `sqlite3` with no external database dependency. Google Chrome is selected as the single v1 browser because its AppleScript interface exposes tab URLs/titles and active-tab switching directly without browser extensions or MITM certificates (`D02`), keeping v1 tightly scoped to one browser.
+- **Consequences:** *Benefit:* Fast MVP iteration in one Python codebase, zero extra database dependencies, and direct tab inspection in Google Chrome. *Cost:* Less native UI polish and a larger runtime footprint than Swift/SwiftUI; Safari, Firefox, and Zen are unsupported in v1 (Safari is deferred post-v1 alongside Firefox and Zen).
+- **Revisit when:** `osascript` polling causes CPU usage to exceed the $< 2\%$ target (`N02`), Python packaging creates friction for early testers, a macOS/Chrome update breaks AppleScript tab access, or Safari/Firefox support becomes a v2 priority.

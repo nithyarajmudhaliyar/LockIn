@@ -11,9 +11,13 @@ Read `README.md`, `AI_CONTEXT.md`, `docs/PROGRESS.md`, and the relevant design d
 
 ## Project-specific checks
 
-*No automated lint, unit test, or build commands are configured yet (LockIn is in the planning stage). Add verified commands here once the codebase is initialized.*
+**Verified test command (Python 3.12 `.venv`):**
+```sh
+.venv/bin/pytest
+```
+*(Or activate `.venv` and run `pytest`. Verified on M1.1: `collected 0 items`, `no tests ran in 0.00s`, exit code `5`.)*
 
-**Current verified checks (pre-code / Step 21):**
+**Documentation and Git hygiene checks:**
 - Verify all Markdown links across `README.md`, `AI_CONTEXT.md`, `AGENTS.md`, and `docs/*.md`.
 - Confirm project name consistency (**LockIn**) and no leftover template placeholders.
 - Before committing, run:

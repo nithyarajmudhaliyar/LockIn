@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 27 December 2026 — M1.1: Project scaffold and v1 stack locked
+
+- Completed: Created `.gitignore`, `pyproject.toml`, and empty package markers (`lockin/__init__.py`, `tests/__init__.py`). Set up `.venv` with Python 3.12.12 (`/opt/homebrew/bin/python3.12`), installed `lockin` in editable mode with dev dependencies (`pyobjc-framework-Cocoa==13.1`, `rumps==0.4.0`, `pytest==9.2.0`), and locked v1 to Python (`pyobjc-framework-Cocoa` + `rumps` + stdlib `sqlite3`) and Google Chrome (`D06`). Updated `docs/DECISIONS.md`, `docs/TECH_STACK.md`, `AI_CONTEXT.md`, and `AGENTS.md`.
+- Evidence: `.venv/bin/pip install -e ".[dev]"` succeeded (`Successfully installed iniconfig-2.3.1 lockin-0.1.0 packaging-26.4 pluggy-1.7.0 pygments-2.21.1 pyobjc-core-13.1 pyobjc-framework-Cocoa-13.1 pytest-9.2.0 rumps-0.4.0`); `.venv/bin/pytest` exited with code `5` (`platform darwin -- Python 3.12.12, pytest-9.2.0, pluggy-1.7.0`, `rootdir: /Users/nithyarajmudhaliyar2007gmail.com/LockIn`, `configfile: pyproject.toml`, `testpaths: tests`, `collected 0 items`, `no tests ran in 0.00s`).
+- Still untested: No application logic, models, SQLite storage, controllers, enforcers, UI, or tests exist yet. Accessibility/AppleScript checks, `osascript` CPU usage (`N02`), and concurrent Emergency Pass handling remain untested.
+- Blocker: None.
+- Next action: `M1.2: Implement dataclasses and enums in lockin/models.py`. Owner: Project maintainer.
+- Related decisions: D06 (builds on D01, D02, D05).
+
 ## 26 December 2026 — Core planning documents drafted
 
 - Completed: Defined the v1 macOS allowlist scope, drafted functional and quality requirements (F01–F04, N01–N04), mapped the request path and SQLite data model, set engineering practices, and logged five core architecture decisions (D01–D05).

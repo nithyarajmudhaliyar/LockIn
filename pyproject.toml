@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lockin"
+version = "0.1.0"
+description = "Local-first macOS allowlist focus app with capped emergency passes and redirect timers."
+requires-python = ">=3.11"
+dependencies = [
+    "pyobjc-framework-Cocoa",
+    "rumps",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+include = ["lockin*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
