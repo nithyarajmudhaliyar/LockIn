@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 27 December 2026 — M1.2: Core data models and validation tests
+
+- Completed: Created `lockin/models.py` with `StrEnum` types (`SessionStatus`, `RuleTargetType`, `PassStatus`, `EventType`), constants (`MAX_EMERGENCY_PASSES = 2`, `PASS_DURATION_SEC = 300`), domain exceptions (`LockInError`, `ValidationError`, `ConflictError`, `NotFoundError`), and validated UTC-aware `@dataclass` models (`FocusSession`, `AllowlistRule`, `EmergencyPass`, `SessionEvent`) matching `docs/ARCHITECTURE.md`. Added `tests/test_models.py` covering valid construction, enum values, exception hierarchy, string normalization, and `ValidationError` invariants. Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 36 items`, `36 passed in 0.02s` on Python 3.12.12 / pytest 9.2.0).
+- Still untested: SQLite persistence and schema constraints, controller concurrency/idempotency, macOS Accessibility/AppleScript enforcers, `osascript` CPU overhead (`N02`), and menu bar UI do not exist yet.
+- Blocker: None.
+- Next action: `M1.3: Implement SQLite schema and connection manager in lockin/storage.py`. Owner: Project maintainer.
+- Related decisions: D05, D06.
+
 ## 27 December 2026 — M1.1: Project scaffold and v1 stack locked
 
 - Completed: Created `.gitignore`, `pyproject.toml`, and empty package markers (`lockin/__init__.py`, `tests/__init__.py`). Set up `.venv` with Python 3.12.12 (`/opt/homebrew/bin/python3.12`), installed `lockin` in editable mode with dev dependencies (`pyobjc-framework-Cocoa==13.1`, `rumps==0.4.0`, `pytest==9.2.0`), and locked v1 to Python (`pyobjc-framework-Cocoa` + `rumps` + stdlib `sqlite3`) and Google Chrome (`D06`). Updated `docs/DECISIONS.md`, `docs/TECH_STACK.md`, `AI_CONTEXT.md`, and `AGENTS.md`.
