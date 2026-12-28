@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 28 December 2026 — M1.4: Core session lifecycle controller and tests
+
+- Completed: Created `lockin/controller.py` with frozen `AllowlistRuleInput` and `SessionController(db, clock=None)` implementing `start_session`, `get_active_session`, `get_session`, `get_session_rules`, `end_session`, `delete_session`, `log_event`, and `list_session_events`. Uses `db.read_connection()` for reads, `db.write_transaction()` (`BEGIN IMMEDIATE`) for atomic writes, model validation via `FocusSession`/`AllowlistRule`/`SessionEvent`, fixed-microsecond UTC ISO-8601 timestamps, atomic `OVERRIDE_USED` logging on `OVERRIDDEN` session end (with privacy-safe `target_label="session_override"`), and `ON DELETE CASCADE` on non-`ACTIVE` deletion. Added `tests/test_controller.py` covering all M1.4 success, validation, conflict, cascade, event ordering, and `NotFoundError` paths. Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 53 items`, `53 passed in 0.18s` on Python 3.12.12 / pytest 9.2.0 — 9 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 8 in `tests/test_storage.py`).
+- Still untested: Emergency Pass activation and expiry, request-ID idempotency, multi-thread concurrency under rapid clicks, macOS `NSWorkspace`/AppleScript enforcers, `osascript` CPU overhead (`N02`), and menu bar UI do not exist yet.
+- Blocker: None.
+- Next action: `M1.5: Implement atomic Emergency Pass methods and concurrency tests in lockin/controller.py`. Owner: Project maintainer.
+- Related decisions: D05, D06.
+
 ## 27 December 2026 — M1.3: SQLite storage layer and schema tests
 
 - Completed: Created `lockin/storage.py` with `default_db_path()` (`~/Library/Application Support/LockIn/focus.db`), owner-only permission enforcement (`0700` parent directory, `0600` database and `-wal`/`-shm` sidecars), and the `Database` class (`isolation_level=None`, `sqlite3.Row`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, atomic `initialize()` creating all 4 tables and 7 indexes, read-only `read_connection()`, `BEGIN IMMEDIATE` `write_transaction()`, and `purge_old_events()`). Added `tests/test_storage.py` covering default path, schema/PRAGMAs, read-only connection, `0700`/`0600` permissions, foreign keys and cascading deletes, DB-level `CHECK`/`UNIQUE` constraints, atomic rollback, and 30-day event purging. Updated `AI_CONTEXT.md`.
