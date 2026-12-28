@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 27 December 2026 — M1.3: SQLite storage layer and schema tests
+
+- Completed: Created `lockin/storage.py` with `default_db_path()` (`~/Library/Application Support/LockIn/focus.db`), owner-only permission enforcement (`0700` parent directory, `0600` database and `-wal`/`-shm` sidecars), and the `Database` class (`isolation_level=None`, `sqlite3.Row`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, atomic `initialize()` creating all 4 tables and 7 indexes, read-only `read_connection()`, `BEGIN IMMEDIATE` `write_transaction()`, and `purge_old_events()`). Added `tests/test_storage.py` covering default path, schema/PRAGMAs, read-only connection, `0700`/`0600` permissions, foreign keys and cascading deletes, DB-level `CHECK`/`UNIQUE` constraints, atomic rollback, and 30-day event purging. Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 44 items`, `44 passed in 0.04s` on Python 3.12.12 / pytest 9.2.0 — 36 in `tests/test_models.py` and 8 in `tests/test_storage.py`).
+- Still untested: `SessionController` business logic, concurrent pass activation and idempotency flows, macOS Accessibility/AppleScript enforcers, `osascript` CPU overhead (`N02`), and menu bar UI do not exist yet.
+- Blocker: None.
+- Next action: `M1.4: Implement core session lifecycle in lockin/controller.py`. Owner: Project maintainer.
+- Related decisions: D05, D06.
+
 ## 27 December 2026 — M1.2: Core data models and validation tests
 
 - Completed: Created `lockin/models.py` with `StrEnum` types (`SessionStatus`, `RuleTargetType`, `PassStatus`, `EventType`), constants (`MAX_EMERGENCY_PASSES = 2`, `PASS_DURATION_SEC = 300`), domain exceptions (`LockInError`, `ValidationError`, `ConflictError`, `NotFoundError`), and validated UTC-aware `@dataclass` models (`FocusSession`, `AllowlistRule`, `EmergencyPass`, `SessionEvent`) matching `docs/ARCHITECTURE.md`. Added `tests/test_models.py` covering valid construction, enum values, exception hierarchy, string normalization, and `ValidationError` invariants. Updated `AI_CONTEXT.md`.

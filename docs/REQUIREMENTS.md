@@ -9,36 +9,41 @@
 **Frequency and Impact:** Happens multiple times per 60-minute study or coding block. Unconscious habit loops (opening YouTube, running random searches, or switching to already-open distracting tabs) break flow state, while rigid third-party blockers either lock users out of genuinely urgent interruptions (like an important email) or get uninstalled out of frustration.
 
 **Observations vs. Assumptions:**
-* **Observed:** Users frequently switch to already-open tabs, installed web apps (PWAs), or non-work apps on autopilot; legitimate urgent interruptions (e.g., recruiter or manager emails) occur mid-session and require brief access to non-allowlisted tools.
-* **Assumed:** Switching from a blocklist to a strict allowlist with a 5-minute emergency pass will break autopilot habits without causing rage-quits; a local-first rule check paired with a 30-second friction override can handle off-topic redirects without sending private browsing data to the cloud; capping emergency passes prevents users from abusing them as a snooze button.
+
+- **Observed:** Users frequently switch to already-open tabs, installed web apps (PWAs), or non-work apps on autopilot; legitimate urgent interruptions (e.g., recruiter or manager emails) occur mid-session and require brief access to non-allowlisted tools.
+- **Assumed:** Switching from a blocklist to a strict allowlist with a 5-minute emergency pass will break autopilot habits without causing rage-quits; a local-first rule check paired with a 30-second friction override can handle off-topic redirects without sending private browsing data to the cloud; capping emergency passes prevents users from abusing them as a snooze button.
 
 ---
 
 ## Functional requirements
 
 ### F01: Start a focus session with a unified allowlist
+
 - **F01:** As a developer or coding student, I want to select specific macOS apps, installed web apps (PWAs), and open browser tabs for a fixed timer so that only my chosen work tools are accessible during the session.
 - **Given** no active focus session and multiple apps/tabs open, **when** I select my allowed apps/tabs (e.g., VS Code, LeetCode, ChatGPT), set a 60-minute timer, and click Start, **then** the session locks, unallowed apps are hidden when activated, and switching to an unallowed tab immediately redirects me back to an allowed tab.
 - **Failure case:** Starting a session with zero allowed apps/tabs or a duration $\le 0$ minutes shows an inline validation error and creates no session; missing macOS Accessibility or Automation permissions displays a guided System Settings prompt instead of silently failing.
 
 ### F02: Trigger a 5-minute emergency pass
+
 - **F02:** As a user in an active focus session, I want to open a non-allowlisted app or tab (such as Gmail) for a strict 5-minute window so that I can handle urgent interruptions without cancelling my entire session.
 - **Given** an active focus session with remaining emergency passes, **when** I request a 5-minute pass for Gmail (either as a browser tab or an installed PWA), **then** Gmail is temporarily added to the allowlist with a visible 5-minute countdown, and upon expiry it is hidden/switched away (not force-closed, to prevent losing unsaved drafts) and focus returns to my work app.
 - **Failure case:** Requesting a pass after hitting the per-session cap (2 passes per 60-minute session) disables the button and shows an inline message stating `0 passes left` for the current session.
 
 ### F03: Enforce redirect timers on links opened during an emergency pass
+
 - **F03:** As a user checking an urgent email during an emergency pass, I want any external link I click to also be constrained by a 5-minute timer so that I cannot sneak out of my focus session into a browsing rabbit hole.
 - **Given** an active 5-minute emergency pass in Gmail, **when** I click a link that opens a new non-allowlisted browser tab, **then** the new tab is automatically placed under a 5-minute timer and cannot chain into a fresh emergency pass.
 - **Failure case:** If the link opens in an unsupported browser (e.g., Firefox, where AppleScript tab inspection is unavailable), the app flags the browser as unmonitored and blocks switching to it rather than allowing an untracked tab.
 
 ### F04: Local-first rule check and friction override for timer extensions
+
 - **F04:** As a privacy-conscious user, I want a local-first rule check to evaluate whether a redirected tab is work-related before allowing a timer extension so that I cannot extend time on off-topic pages while keeping my browsing data off external servers.
 - **Given** a redirected tab running on a 5-minute timer, **when** I click "Extend Timer," **then** the local rule checker evaluates the tab's domain/title on-device; if it matches my work niche (e.g., a GitHub PR or docs), the extension is granted, and if it is off-topic (e.g., entertainment or social feeds), the extension is blocked and the tab is hidden when the timer expires.
 - **Failure case:** If the local rule checker triggers a false alarm on a vague title (e.g., `"Untitled Doc"` or `"Inbox (4)"`), the user must complete a friction-gated override (a 30-second countdown + typing a mandatory 1-line reason) to extend the timer; if they cancel or leave the reason blank, no extension is granted.
 
 ---
 
-## Quality and access
+## Non-functional requirements
 
 - **N01 (Interception Latency):** Unallowed app switches (`NSWorkspace`) and blocked tab switches (AppleScript polling) must be intercepted and redirected in $< 1\text{ second}$ under normal developer workloads (15+ open tabs, 5+ running apps), measured via timestamped event logs comparing focus-change events to hide/switch completion.
 - **N02 (Resource Overhead):** Background daemon CPU usage must stay $< 2\%$ and memory usage $< 150\text{ MB}$ during an active 60-minute session on macOS, measured via Activity Monitor / `ps` sampling over a 1-hour run.
