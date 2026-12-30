@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -12,6 +13,8 @@ from lockin.models import (
     ConflictError,
     EventType,
     NotFoundError,
+    PASS_DURATION_SEC,
+    PassStatus,
     RuleTargetType,
     SessionStatus,
     ValidationError,
@@ -230,3 +233,316 @@ def test_unknown_session_id_raises_not_found(tmp_path: Path) -> None:
         controller.log_event(missing, EventType.BLOCKED_TAB, "youtube.com")
     with pytest.raises(NotFoundError):
         controller.list_session_events(missing)
+    with pytest.raises(NotFoundError):
+        controller.activate_emergency_pass(
+            missing, request_id="req-1", target_domain="mail.google.com"
+        )
+    with pytest.raises(NotFoundError):
+        controller.get_active_pass(missing)
+    with pytest.raises(NotFoundError):
+        controller.list_session_passes(missing)
+
+
+def test_activate_emergency_pass_target_variants(tmp_path: Path) -> None:
+    _, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules(), max_passes=3)
+
+    res1 = controller.activate_emergency_pass(
+        session.session_id,
+        request_id="  req-1  ",
+        target_domain="  Mail.Google.COM  ",
+    )
+    assert res1.emergency_pass.request_id == "req-1"
+    assert res1.emergency_pass.target_domain == "mail.google.com"
+    assert res1.emergency_pass.target_bundle_id is None
+    assert res1.emergency_pass.status == PassStatus.ACTIVE
+    assert res1.emergency_pass.expires_at == clock.current + timedelta(
+        seconds=PASS_DURATION_SEC
+    )
+    assert res1.passes_remaining == 2
+    assert controller.get_session(session.session_id).passes_used == 1
+    assert controller.get_active_pass(session.session_id) == res1.emergency_pass
+
+    clock.advance(60)
+    controller.expire_emergency_pass(res1.emergency_pass.pass_id)
+
+    clock.advance(60)
+    res2 = controller.activate_emergency_pass(
+        session.session_id,
+        request_id="req-2",
+        target_bundle_id="  com.google.Chrome.app.Gmail  ",
+        duration_sec=180,
+    )
+    assert res2.emergency_pass.target_domain is None
+    assert res2.emergency_pass.target_bundle_id == "com.google.Chrome.app.Gmail"
+    assert res2.emergency_pass.expires_at == clock.current + timedelta(seconds=180)
+    assert res2.passes_remaining == 1
+
+    clock.advance(60)
+    controller.expire_emergency_pass(res2.emergency_pass.pass_id)
+
+    clock.advance(60)
+    res3 = controller.activate_emergency_pass(
+        session.session_id,
+        request_id="req-3",
+        target_domain="SLACK.COM",
+        target_bundle_id="com.tinyspeck.slackmacgap",
+    )
+    assert res3.emergency_pass.target_domain == "slack.com"
+    assert res3.emergency_pass.target_bundle_id == "com.tinyspeck.slackmacgap"
+    assert res3.passes_remaining == 0
+
+    passes = controller.list_session_passes(session.session_id)
+    assert [p.request_id for p in passes] == ["req-1", "req-2", "req-3"]
+
+    started_events = [
+        e
+        for e in controller.list_session_events(session.session_id)
+        if e.event_type == EventType.PASS_STARTED
+    ]
+    assert [e.target_label for e in started_events] == [
+        "mail.google.com",
+        "com.google.Chrome.app.Gmail",
+        "slack.com",
+    ]
+
+
+def test_activate_emergency_pass_validation_failures(tmp_path: Path) -> None:
+    _, controller, _ = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules())
+
+    for bad_request_id in ("", "   "):
+        with pytest.raises(ValidationError):
+            controller.activate_emergency_pass(
+                session.session_id,
+                request_id=bad_request_id,
+                target_domain="mail.google.com",
+            )
+
+    with pytest.raises(ValidationError):
+        controller.activate_emergency_pass(session.session_id, request_id="req-1")
+    with pytest.raises(ValidationError):
+        controller.activate_emergency_pass(
+            session.session_id,
+            request_id="req-1",
+            target_domain="   ",
+            target_bundle_id="   ",
+        )
+
+    for bad_duration in (0, -30, True):
+        with pytest.raises(ValidationError):
+            controller.activate_emergency_pass(
+                session.session_id,
+                request_id="req-1",
+                target_domain="mail.google.com",
+                duration_sec=bad_duration,
+            )
+
+    assert controller.get_session(session.session_id).passes_used == 0
+    assert controller.list_session_passes(session.session_id) == []
+
+
+def test_emergency_pass_cap_and_no_chaining(tmp_path: Path) -> None:
+    _, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules(), max_passes=2)
+
+    p1 = controller.activate_emergency_pass(
+        session.session_id, request_id="req-1", target_domain="mail.google.com"
+    ).emergency_pass
+
+    # Cannot chain while first pass is ACTIVE.
+    with pytest.raises(ConflictError):
+        controller.activate_emergency_pass(
+            session.session_id, request_id="req-chain-1", target_domain="calendar.google.com"
+        )
+
+    # Cannot chain while first pass is EXTENDED either.
+    clock.advance(60)
+    controller.extend_emergency_pass(p1.pass_id, extra_sec=120)
+    with pytest.raises(ConflictError):
+        controller.activate_emergency_pass(
+            session.session_id, request_id="req-chain-2", target_domain="calendar.google.com"
+        )
+
+    controller.expire_emergency_pass(p1.pass_id)
+
+    clock.advance(60)
+    p2 = controller.activate_emergency_pass(
+        session.session_id, request_id="req-2", target_domain="mail.google.com"
+    ).emergency_pass
+    controller.expire_emergency_pass(p2.pass_id)
+
+    with pytest.raises(ConflictError):
+        controller.activate_emergency_pass(
+            session.session_id, request_id="req-3", target_domain="mail.google.com"
+        )
+    assert controller.get_session(session.session_id).passes_used == 2
+    assert controller.get_active_pass(session.session_id) is None
+
+
+def test_emergency_pass_idempotent_retry_and_target_mismatch(tmp_path: Path) -> None:
+    _, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules(), max_passes=1)
+
+    first = controller.activate_emergency_pass(
+        session.session_id, request_id="req-idem", target_domain="mail.google.com"
+    )
+    assert first.passes_remaining == 0
+
+    # Retrying with the same request_id (even at cap, with different casing/spacing) returns original pass.
+    clock.advance(10)
+    replay = controller.activate_emergency_pass(
+        session.session_id,
+        request_id="  req-idem  ",
+        target_domain="  MAIL.GOOGLE.COM  ",
+    )
+    assert replay.emergency_pass == first.emergency_pass
+    assert replay.passes_remaining == 0
+    assert controller.get_session(session.session_id).passes_used == 1
+    assert len(controller.list_session_passes(session.session_id)) == 1
+    assert [
+        e
+        for e in controller.list_session_events(session.session_id)
+        if e.event_type == EventType.PASS_STARTED
+    ] == [controller.list_session_events(session.session_id)[0]]
+
+    # Reusing request_id for a different target fails with ConflictError.
+    with pytest.raises(ConflictError):
+        controller.activate_emergency_pass(
+            session.session_id,
+            request_id="req-idem",
+            target_domain="calendar.google.com",
+        )
+
+
+def test_expire_and_extend_emergency_pass_rules(tmp_path: Path) -> None:
+    _, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules())
+
+    with pytest.raises(NotFoundError):
+        controller.expire_emergency_pass("missing-pass")
+    with pytest.raises(NotFoundError):
+        controller.extend_emergency_pass("missing-pass")
+
+    active_pass = controller.activate_emergency_pass(
+        session.session_id, request_id="req-1", target_domain="github.com"
+    ).emergency_pass
+
+    with pytest.raises(ValidationError):
+        controller.extend_emergency_pass(active_pass.pass_id, extra_sec=0)
+    with pytest.raises(ValidationError):
+        controller.extend_emergency_pass(active_pass.pass_id, extra_sec=True)
+
+    clock.advance(30)
+    extended = controller.extend_emergency_pass(
+        active_pass.pass_id,
+        extra_sec=180,
+        override_reason="  PR review required  ",
+    )
+    assert extended.status == PassStatus.EXTENDED
+    assert extended.expires_at == active_pass.expires_at + timedelta(seconds=180)
+    assert extended.override_reason == "PR review required"
+
+    events = controller.list_session_events(session.session_id)
+    assert events[-1].event_type == EventType.OVERRIDE_USED
+    assert events[-1].target_label == "github.com"
+
+    # Subsequent extension without override_reason preserves the stored reason and logs no extra override event.
+    event_count_before = len(events)
+    extended_again = controller.extend_emergency_pass(active_pass.pass_id, extra_sec=60)
+    assert extended_again.override_reason == "PR review required"
+    assert len(controller.list_session_events(session.session_id)) == event_count_before
+
+    clock.advance(60)
+    expired = controller.expire_emergency_pass(active_pass.pass_id)
+    assert expired.status == PassStatus.EXPIRED
+    assert controller.get_active_pass(session.session_id) is None
+    assert controller.list_session_events(session.session_id)[-1].event_type == (
+        EventType.PASS_EXPIRED
+    )
+
+    with pytest.raises(ConflictError):
+        controller.expire_emergency_pass(active_pass.pass_id)
+    with pytest.raises(ConflictError):
+        controller.extend_emergency_pass(active_pass.pass_id, extra_sec=60)
+
+    # Ending the session rejects future pass activation.
+    controller.end_session(session.session_id, SessionStatus.COMPLETED)
+    with pytest.raises(ConflictError):
+        controller.activate_emergency_pass(
+            session.session_id, request_id="req-after-end", target_domain="mail.google.com"
+        )
+
+
+def test_end_session_expires_active_pass_atomically(tmp_path: Path) -> None:
+    _, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules())
+    active_pass = controller.activate_emergency_pass(
+        session.session_id, request_id="req-1", target_domain="mail.google.com"
+    ).emergency_pass
+
+    clock.advance(45)
+    ended = controller.end_session(session.session_id, SessionStatus.COMPLETED)
+    assert ended.status == SessionStatus.COMPLETED
+    assert controller.get_active_pass(session.session_id) is None
+
+    persisted_pass = controller.list_session_passes(session.session_id)[0]
+    assert persisted_pass.pass_id == active_pass.pass_id
+    assert persisted_pass.status == PassStatus.EXPIRED
+    assert [e.event_type for e in controller.list_session_events(session.session_id)] == [
+        EventType.PASS_STARTED,
+        EventType.PASS_EXPIRED,
+    ]
+
+    with pytest.raises(ConflictError):
+        controller.extend_emergency_pass(active_pass.pass_id, extra_sec=60)
+
+
+def test_concurrent_emergency_pass_activation_respects_cap(tmp_path: Path) -> None:
+    db, controller, clock = _new_controller(tmp_path)
+    session, _ = controller.start_session(3600, _default_rules(), max_passes=2)
+
+    first = controller.activate_emergency_pass(
+        session.session_id, request_id="req-1", target_domain="mail.google.com"
+    ).emergency_pass
+    clock.advance(10)
+    controller.expire_emergency_pass(first.pass_id)
+    assert controller.get_session(session.session_id).passes_used == 1
+
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+    outcomes_lock = threading.Lock()
+
+    def worker(req_id: str) -> None:
+        barrier.wait()
+        try:
+            result = controller.activate_emergency_pass(
+                session.session_id,
+                request_id=req_id,
+                target_domain="mail.google.com",
+            )
+            with outcomes_lock:
+                outcomes.append(result)
+        except Exception as exc:  # pragma: no cover - asserted below
+            with outcomes_lock:
+                outcomes.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("req-race-a",))
+    t2 = threading.Thread(target=worker, args=("req-race-b",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    successes = [item for item in outcomes if not isinstance(item, Exception)]
+    conflicts = [item for item in outcomes if isinstance(item, ConflictError)]
+    assert len(successes) == 1
+    assert len(conflicts) == 1
+    assert len(outcomes) == 2
+
+    assert controller.get_session(session.session_id).passes_used == 2
+    with db.read_connection() as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM emergency_passes").fetchone()[0] == 2
+        )

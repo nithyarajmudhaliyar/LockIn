@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 28 December 2026 — M1.5: Atomic Emergency Pass, idempotency, and concurrency tests (Milestone 1 complete)
+
+- Completed: Extended `lockin/controller.py` with frozen `PassActivationResult` and Emergency Pass lifecycle methods: `activate_emergency_pass` (upfront target/request_id/duration validation, `BEGIN IMMEDIATE` idempotency check before active/no-chaining/cap checks with target-mismatch `ConflictError`, atomic pass insert + `passes_used` increment + privacy-safe `PASS_STARTED` event), `get_active_pass`, `list_session_passes`, `expire_emergency_pass` (atomic `EXPIRED` update + `PASS_EXPIRED` event), and `extend_emergency_pass` (extends `expires_at`, marks `EXTENDED`, preserves prior reason when omitted, logs privacy-safe `OVERRIDE_USED` when `override_reason` is non-empty). Updated `end_session` to atomically expire any `ACTIVE`/`EXTENDED` pass and log `PASS_EXPIRED`. Expanded `tests/test_controller.py` with 7 new tests including a `threading.Barrier(2)` concurrent pass activation race test. Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 60 items`, `60 passed in 0.16s` on Python 3.12.12 / pytest 9.2.0 — 16 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 8 in `tests/test_storage.py`).
+- Still untested: macOS Accessibility/`NSWorkspace` app enforcer, Google Chrome AppleScript tab poller, `osascript` CPU overhead (`N02`), redirect-link tracking, local domain/title rule checker, and `rumps` menu bar UI do not exist yet.
+- Blocker: None.
+- Next action: `M2.1: Implement macOS permission checker in lockin/permissions.py`. Owner: Project maintainer.
+- Related decisions: D05, D06.
+
 ## 28 December 2026 — M1.4: Core session lifecycle controller and tests
 
 - Completed: Created `lockin/controller.py` with frozen `AllowlistRuleInput` and `SessionController(db, clock=None)` implementing `start_session`, `get_active_session`, `get_session`, `get_session_rules`, `end_session`, `delete_session`, `log_event`, and `list_session_events`. Uses `db.read_connection()` for reads, `db.write_transaction()` (`BEGIN IMMEDIATE`) for atomic writes, model validation via `FocusSession`/`AllowlistRule`/`SessionEvent`, fixed-microsecond UTC ISO-8601 timestamps, atomic `OVERRIDE_USED` logging on `OVERRIDDEN` session end (with privacy-safe `target_label="session_override"`), and `ON DELETE CASCADE` on non-`ACTIVE` deletion. Added `tests/test_controller.py` covering all M1.4 success, validation, conflict, cascade, event ordering, and `NotFoundError` paths. Updated `AI_CONTEXT.md`.

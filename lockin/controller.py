@@ -11,10 +11,13 @@ import uuid
 from lockin.models import (
     AllowlistRule,
     ConflictError,
+    EmergencyPass,
     EventType,
     FocusSession,
     MAX_EMERGENCY_PASSES,
     NotFoundError,
+    PASS_DURATION_SEC,
+    PassStatus,
     RuleTargetType,
     SessionEvent,
     SessionStatus,
@@ -27,6 +30,10 @@ _SESSION_COLUMNS = (
     "max_passes, passes_used, override_reason"
 )
 _RULE_COLUMNS = "rule_id, session_id, target_type, target_value, display_name"
+_PASS_COLUMNS = (
+    "pass_id, session_id, request_id, target_domain, target_bundle_id, "
+    "started_at, expires_at, status, override_reason"
+)
 _EVENT_COLUMNS = "event_id, session_id, event_type, target_label, created_at"
 
 
@@ -37,6 +44,63 @@ class AllowlistRuleInput:
     target_type: RuleTargetType
     target_value: str
     display_name: str
+
+
+@dataclass(frozen=True)
+class PassActivationResult:
+    """Result of activating or idempotently replaying an emergency pass."""
+
+    emergency_pass: EmergencyPass
+    passes_remaining: int
+
+
+def _require_positive_int(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{field_name} must be an integer.")
+    if value <= 0:
+        raise ValidationError(f"{field_name} must be greater than 0.")
+    return value
+
+
+def _normalize_request_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("request_id must be a non-empty string.")
+    stripped = value.strip()
+    if not stripped:
+        raise ValidationError("request_id must not be empty.")
+    return stripped
+
+
+def _normalize_pass_targets(
+    target_domain: str | None,
+    target_bundle_id: str | None,
+) -> tuple[str | None, str | None]:
+    if target_domain is not None and not isinstance(target_domain, str):
+        raise ValidationError("target_domain must be a string or None.")
+    if target_bundle_id is not None and not isinstance(target_bundle_id, str):
+        raise ValidationError("target_bundle_id must be a string or None.")
+
+    clean_domain = (
+        target_domain.strip().lower() or None if target_domain is not None else None
+    )
+    clean_bundle_id = (
+        target_bundle_id.strip() or None if target_bundle_id is not None else None
+    )
+    if clean_domain is None and clean_bundle_id is None:
+        raise ValidationError(
+            "At least one of target_domain or target_bundle_id is required."
+        )
+    return clean_domain, clean_bundle_id
+
+
+def _pass_target_label(
+    target_domain: str | None,
+    target_bundle_id: str | None,
+) -> str:
+    if target_domain is not None:
+        return target_domain
+    assert target_bundle_id is not None
+    return target_bundle_id
 
 
 def _format_utc(value: datetime) -> str:
@@ -73,6 +137,20 @@ def _row_to_rule(row: sqlite3.Row) -> AllowlistRule:
     )
 
 
+def _row_to_pass(row: sqlite3.Row) -> EmergencyPass:
+    return EmergencyPass(
+        pass_id=row["pass_id"],
+        session_id=row["session_id"],
+        request_id=row["request_id"],
+        started_at=_parse_utc(row["started_at"]),
+        expires_at=_parse_utc(row["expires_at"]),
+        status=PassStatus(row["status"]),
+        target_domain=row["target_domain"],
+        target_bundle_id=row["target_bundle_id"],
+        override_reason=row["override_reason"],
+    )
+
+
 def _row_to_event(row: sqlite3.Row) -> SessionEvent:
     return SessionEvent(
         event_id=row["event_id"],
@@ -83,6 +161,23 @@ def _row_to_event(row: sqlite3.Row) -> SessionEvent:
     )
 
 
+def _insert_event(conn: sqlite3.Connection, event: SessionEvent) -> None:
+    conn.execute(
+        """
+        INSERT INTO session_events (
+            event_id, session_id, event_type, target_label, created_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            event.event_id,
+            event.session_id,
+            event.event_type.value,
+            event.target_label,
+            _format_utc(event.created_at),
+        ),
+    )
+
+
 def _require_session_row(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row:
     row = conn.execute(
         f"SELECT {_SESSION_COLUMNS} FROM focus_sessions WHERE session_id = ?",
@@ -90,6 +185,16 @@ def _require_session_row(conn: sqlite3.Connection, session_id: str) -> sqlite3.R
     ).fetchone()
     if row is None:
         raise NotFoundError(f"Session not found: {session_id}")
+    return row
+
+
+def _require_pass_row(conn: sqlite3.Connection, pass_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        f"SELECT {_PASS_COLUMNS} FROM emergency_passes WHERE pass_id = ?",
+        (pass_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFoundError(f"Emergency pass not found: {pass_id}")
     return row
 
 
@@ -113,10 +218,7 @@ class SessionController:
         max_passes: int = MAX_EMERGENCY_PASSES,
     ) -> tuple[FocusSession, list[AllowlistRule]]:
         """Create and lock a new ACTIVE session with its allowlist rules atomically."""
-        if isinstance(duration_sec, bool) or not isinstance(duration_sec, int):
-            raise ValidationError("duration_sec must be an integer.")
-        if duration_sec <= 0:
-            raise ValidationError("duration_sec must be greater than 0.")
+        _require_positive_int(duration_sec, "duration_sec")
 
         rule_inputs = list(rules)
         if not rule_inputs:
@@ -285,30 +387,295 @@ class SessionController:
                 """,
                 (updated.status.value, updated.override_reason, updated.session_id),
             )
+            ended_at = self._clock()
+            active_passes = conn.execute(
+                f"""
+                SELECT {_PASS_COLUMNS}
+                FROM emergency_passes
+                WHERE session_id = ? AND status IN ('ACTIVE', 'EXTENDED')
+                ORDER BY started_at ASC, rowid ASC
+                """,
+                (updated.session_id,),
+            ).fetchall()
+            for pass_row in active_passes:
+                conn.execute(
+                    "UPDATE emergency_passes SET status = ? WHERE pass_id = ?",
+                    (PassStatus.EXPIRED.value, pass_row["pass_id"]),
+                )
+                expired_event = SessionEvent(
+                    event_id=str(uuid.uuid4()),
+                    session_id=updated.session_id,
+                    event_type=EventType.PASS_EXPIRED,
+                    target_label=_pass_target_label(
+                        pass_row["target_domain"],
+                        pass_row["target_bundle_id"],
+                    ),
+                    created_at=ended_at,
+                )
+                _insert_event(conn, expired_event)
+
             if updated.status == SessionStatus.OVERRIDDEN:
                 event = SessionEvent(
                     event_id=str(uuid.uuid4()),
                     session_id=updated.session_id,
                     event_type=EventType.OVERRIDE_USED,
                     target_label="session_override",
-                    created_at=self._clock(),
+                    created_at=ended_at,
                 )
-                conn.execute(
-                    """
-                    INSERT INTO session_events (
-                        event_id, session_id, event_type, target_label, created_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event.event_id,
-                        event.session_id,
-                        event.event_type.value,
-                        event.target_label,
-                        _format_utc(event.created_at),
-                    ),
-                )
+                _insert_event(conn, event)
 
         return updated
+
+    def activate_emergency_pass(
+        self,
+        session_id: str,
+        request_id: str,
+        target_domain: str | None = None,
+        target_bundle_id: str | None = None,
+        duration_sec: int = PASS_DURATION_SEC,
+    ) -> PassActivationResult:
+        """Atomically activate a non-chaining emergency pass with request_id idempotency."""
+        clean_request_id = _normalize_request_id(request_id)
+        clean_duration = _require_positive_int(duration_sec, "duration_sec")
+        clean_domain, clean_bundle_id = _normalize_pass_targets(
+            target_domain, target_bundle_id
+        )
+
+        with self.db.write_transaction() as conn:
+            session = _row_to_session(_require_session_row(conn, session_id))
+
+            existing_row = conn.execute(
+                f"""
+                SELECT {_PASS_COLUMNS}
+                FROM emergency_passes
+                WHERE session_id = ? AND request_id = ?
+                """,
+                (session.session_id, clean_request_id),
+            ).fetchone()
+            if existing_row is not None:
+                existing_pass = _row_to_pass(existing_row)
+                if (
+                    existing_pass.target_domain != clean_domain
+                    or existing_pass.target_bundle_id != clean_bundle_id
+                ):
+                    raise ConflictError(
+                        f"request_id {clean_request_id!r} was already used for a different target."
+                    )
+                return PassActivationResult(
+                    emergency_pass=existing_pass,
+                    passes_remaining=session.max_passes - session.passes_used,
+                )
+
+            if session.status != SessionStatus.ACTIVE:
+                raise ConflictError(
+                    f"Cannot activate pass for session in status {session.status}."
+                )
+
+            active_row = conn.execute(
+                """
+                SELECT pass_id
+                FROM emergency_passes
+                WHERE session_id = ? AND status IN ('ACTIVE', 'EXTENDED')
+                LIMIT 1
+                """,
+                (session.session_id,),
+            ).fetchone()
+            if active_row is not None:
+                raise ConflictError(
+                    f"Another emergency pass is already active: {active_row['pass_id']}"
+                )
+
+            if session.passes_used >= session.max_passes:
+                raise ConflictError("No emergency passes remaining for this session.")
+
+            started_at = self._clock()
+            new_pass = EmergencyPass(
+                pass_id=str(uuid.uuid4()),
+                session_id=session.session_id,
+                request_id=clean_request_id,
+                started_at=started_at,
+                expires_at=started_at + timedelta(seconds=clean_duration),
+                status=PassStatus.ACTIVE,
+                target_domain=clean_domain,
+                target_bundle_id=clean_bundle_id,
+                override_reason=None,
+            )
+            conn.execute(
+                """
+                INSERT INTO emergency_passes (
+                    pass_id, session_id, request_id, target_domain, target_bundle_id,
+                    started_at, expires_at, status, override_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_pass.pass_id,
+                    new_pass.session_id,
+                    new_pass.request_id,
+                    new_pass.target_domain,
+                    new_pass.target_bundle_id,
+                    _format_utc(new_pass.started_at),
+                    _format_utc(new_pass.expires_at),
+                    new_pass.status.value,
+                    new_pass.override_reason,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE focus_sessions
+                SET passes_used = passes_used + 1
+                WHERE session_id = ?
+                """,
+                (session.session_id,),
+            )
+            _insert_event(
+                conn,
+                SessionEvent(
+                    event_id=str(uuid.uuid4()),
+                    session_id=session.session_id,
+                    event_type=EventType.PASS_STARTED,
+                    target_label=_pass_target_label(
+                        new_pass.target_domain, new_pass.target_bundle_id
+                    ),
+                    created_at=started_at,
+                ),
+            )
+            return PassActivationResult(
+                emergency_pass=new_pass,
+                passes_remaining=session.max_passes - (session.passes_used + 1),
+            )
+
+    def get_active_pass(self, session_id: str) -> EmergencyPass | None:
+        """Return the ACTIVE or EXTENDED pass for a session, or None."""
+        with self.db.read_connection() as conn:
+            _require_session_row(conn, session_id)
+            row = conn.execute(
+                f"""
+                SELECT {_PASS_COLUMNS}
+                FROM emergency_passes
+                WHERE session_id = ? AND status IN ('ACTIVE', 'EXTENDED')
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        return _row_to_pass(row) if row is not None else None
+
+    def list_session_passes(self, session_id: str) -> list[EmergencyPass]:
+        """Return all emergency passes for a session ordered chronologically."""
+        with self.db.read_connection() as conn:
+            _require_session_row(conn, session_id)
+            rows = conn.execute(
+                f"""
+                SELECT {_PASS_COLUMNS}
+                FROM emergency_passes
+                WHERE session_id = ?
+                ORDER BY started_at ASC, rowid ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [_row_to_pass(row) for row in rows]
+
+    def expire_emergency_pass(self, pass_id: str) -> EmergencyPass:
+        """Atomically expire a pass and log a PASS_EXPIRED event."""
+        with self.db.write_transaction() as conn:
+            current = _row_to_pass(_require_pass_row(conn, pass_id))
+            if current.status == PassStatus.EXPIRED:
+                raise ConflictError(f"Emergency pass {pass_id} is already expired.")
+
+            updated = EmergencyPass(
+                pass_id=current.pass_id,
+                session_id=current.session_id,
+                request_id=current.request_id,
+                started_at=current.started_at,
+                expires_at=current.expires_at,
+                status=PassStatus.EXPIRED,
+                target_domain=current.target_domain,
+                target_bundle_id=current.target_bundle_id,
+                override_reason=current.override_reason,
+            )
+            conn.execute(
+                "UPDATE emergency_passes SET status = ? WHERE pass_id = ?",
+                (updated.status.value, updated.pass_id),
+            )
+            _insert_event(
+                conn,
+                SessionEvent(
+                    event_id=str(uuid.uuid4()),
+                    session_id=updated.session_id,
+                    event_type=EventType.PASS_EXPIRED,
+                    target_label=_pass_target_label(
+                        updated.target_domain, updated.target_bundle_id
+                    ),
+                    created_at=self._clock(),
+                ),
+            )
+            return updated
+
+    def extend_emergency_pass(
+        self,
+        pass_id: str,
+        extra_sec: int = PASS_DURATION_SEC,
+        override_reason: str | None = None,
+    ) -> EmergencyPass:
+        """Extend an active/extended pass within an ACTIVE session atomically."""
+        clean_extra = _require_positive_int(extra_sec, "extra_sec")
+        if override_reason is not None and not isinstance(override_reason, str):
+            raise ValidationError("override_reason must be a string or None.")
+        cleaned_reason = (
+            override_reason.strip() or None if override_reason is not None else None
+        )
+
+        with self.db.write_transaction() as conn:
+            current = _row_to_pass(_require_pass_row(conn, pass_id))
+            session = _row_to_session(_require_session_row(conn, current.session_id))
+            if session.status != SessionStatus.ACTIVE:
+                raise ConflictError(
+                    f"Cannot extend pass while session is {session.status}."
+                )
+            if current.status == PassStatus.EXPIRED:
+                raise ConflictError(f"Emergency pass {pass_id} is already expired.")
+
+            stored_reason = (
+                cleaned_reason if cleaned_reason is not None else current.override_reason
+            )
+            updated = EmergencyPass(
+                pass_id=current.pass_id,
+                session_id=current.session_id,
+                request_id=current.request_id,
+                started_at=current.started_at,
+                expires_at=current.expires_at + timedelta(seconds=clean_extra),
+                status=PassStatus.EXTENDED,
+                target_domain=current.target_domain,
+                target_bundle_id=current.target_bundle_id,
+                override_reason=stored_reason,
+            )
+            conn.execute(
+                """
+                UPDATE emergency_passes
+                SET expires_at = ?, status = ?, override_reason = ?
+                WHERE pass_id = ?
+                """,
+                (
+                    _format_utc(updated.expires_at),
+                    updated.status.value,
+                    updated.override_reason,
+                    updated.pass_id,
+                ),
+            )
+            if cleaned_reason is not None:
+                _insert_event(
+                    conn,
+                    SessionEvent(
+                        event_id=str(uuid.uuid4()),
+                        session_id=updated.session_id,
+                        event_type=EventType.OVERRIDE_USED,
+                        target_label=_pass_target_label(
+                            updated.target_domain, updated.target_bundle_id
+                        ),
+                        created_at=self._clock(),
+                    ),
+                )
+            return updated
 
     def delete_session(self, session_id: str) -> None:
         """Delete a non-ACTIVE session and cascade-delete its child records."""
@@ -339,20 +706,7 @@ class SessionController:
         )
         with self.db.write_transaction() as conn:
             _require_session_row(conn, event.session_id)
-            conn.execute(
-                """
-                INSERT INTO session_events (
-                    event_id, session_id, event_type, target_label, created_at
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    event.event_id,
-                    event.session_id,
-                    event.event_type.value,
-                    event.target_label,
-                    _format_utc(event.created_at),
-                ),
-            )
+            _insert_event(conn, event)
         return event
 
     def list_session_events(self, session_id: str) -> list[SessionEvent]:
