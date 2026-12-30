@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 30 December 2026 — M2.2: Running apps and Chrome PWA discovery
+
+- Completed: Created `lockin/app_enforcer.py` with `CHROME_PWA_BUNDLE_PREFIX`, frozen `RunningAppInfo` (`to_rule_input()`), `classify_app_target_type()`, `discover_running_apps()` (injectable provider, lazy `AppKit.NSWorkspace` / `NSApplicationActivationPolicyRegular` access, excludes terminated/non-regular/blank/excluded apps, falls back to `bundle_id` for blank localized names, deduplicates preferring active then lowest `pid`, sorts case-insensitively), `format_running_apps()`, and `python -m lockin.app_enforcer` CLI summary. Added `tests/test_app_enforcer.py` with 7 stub-based unit tests. Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 82 items`, `82 passed in 0.15s` on Python 3.12.12 / pytest 9.2.0 — 7 in `tests/test_app_enforcer.py`, 15 in `tests/test_permissions.py`, 16 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 8 in `tests/test_storage.py`). Live smoke test `.venv/bin/python -m lockin.app_enforcer` exited with code `0` (detected 4 regular apps and 2 Chrome PWAs, with 1 active marker).
+- Still untested: Foreground app-switch listener (`NSWorkspaceDidActivateApplicationNotification`), non-destructive `app.hide()` snap-back, Accessibility live enforcement verification, `SessionController` enforcer wiring, Google Chrome AppleScript tab poller, `osascript` CPU overhead (`N02`), and `rumps` menu bar UI do not exist yet.
+- Blocker: Accessibility permission was `DENIED` in M2.1 for the host terminal/Python process — enable it in System Settings → Privacy & Security → Accessibility (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) before testing live hiding/snap-back in M2.4. Owner: Project maintainer.
+- Next action: `M2.3: Implement NSWorkspaceDidActivateApplicationNotification listener in lockin/app_enforcer.py`. Owner: Project maintainer.
+- Related decisions: D01, D06.
+
 ## 30 December 2026 — M2.1: macOS Accessibility and Chrome Automation permission checker
 
 - Completed: Created `lockin/permissions.py` with `PermissionState` (`GRANTED`, `DENIED`, `UNKNOWN`), frozen `PermissionCheckResult` and `PermissionReport` (`all_granted`, `missing`), allowlisted macOS System Settings deep-link constants (`ACCESSIBILITY_SETTINGS_URL`, `AUTOMATION_SETTINGS_URL`), `PermissionChecker` (injectable probes/runners; `ctypes` `AXIsProcessTrusted()` for Accessibility; `NSWorkspace.sharedWorkspace().runningApplications()` guard + 2s read-only `osascript` window-count probe for Chrome Automation so closed Chrome is never launched; allowlisted `open_settings`), and `python -m lockin.permissions` CLI summary. Added `tests/test_permissions.py` with 15 mocked unit tests (no real `osascript`, `open`, or system popups spawned). Updated `AI_CONTEXT.md`.
