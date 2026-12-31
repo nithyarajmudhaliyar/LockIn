@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 30 December 2026 — M2.3: Foreground app-switch listener
+
+- Completed: Extended `lockin/app_enforcer.py` by extracting `running_app_from_ns_app()` (reused by `discover_running_apps()`), adding UTC-validated frozen `AppActivationEvent`, implementing `ForegroundAppListener` (lazy `AppKit` imports, PyObjC `addObserverForName_object_queue_usingBlock_` observer, idempotent `start()`/`stop()`, `is_running`, context manager, safe `handle_notification()` ignoring missing `userInfo`/keys/non-regular/terminated/blank/excluded apps), `format_activation_event()`, and optional `--watch [SECONDS]` CLI mode running `NSRunLoop` in `0.1s` intervals with clean Ctrl+C/timeout teardown. Expanded `tests/test_app_enforcer.py` with 4 new pure-Python stubbed unit tests (11 total in file). Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 86 items`, `86 passed in 0.19s` on Python 3.12.12 / pytest 9.2.0 — 11 in `tests/test_app_enforcer.py`, 16 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 15 in `tests/test_permissions.py`, 8 in `tests/test_storage.py`). Live smoke test `.venv/bin/python -m lockin.app_enforcer --watch 2` exited with code `0`, captured 1 live foreground activation event, and stopped cleanly.
+- Still untested: Live Chrome PWA switch observation and extended Cmd+Tab sequence testing, non-destructive `app.hide()` focus snap-back, `SessionController` enforcement/`BLOCKED_APP` logging, Google Chrome AppleScript tab polling, `osascript` CPU overhead (`N02`), and `rumps` menu bar UI do not exist yet.
+- Blocker: Accessibility permission was `DENIED` in M2.1 for the host terminal/Python process — enable it in System Settings → Privacy & Security → Accessibility (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) before testing live hiding/snap-back in M2.4. Owner: Project maintainer.
+- Next action: `M2.4: Implement non-destructive app.hide() and snap-back in lockin/app_enforcer.py`. Owner: Project maintainer.
+- Related decisions: D01, D06.
+
 ## 30 December 2026 — M2.2: Running apps and Chrome PWA discovery
 
 - Completed: Created `lockin/app_enforcer.py` with `CHROME_PWA_BUNDLE_PREFIX`, frozen `RunningAppInfo` (`to_rule_input()`), `classify_app_target_type()`, `discover_running_apps()` (injectable provider, lazy `AppKit.NSWorkspace` / `NSApplicationActivationPolicyRegular` access, excludes terminated/non-regular/blank/excluded apps, falls back to `bundle_id` for blank localized names, deduplicates preferring active then lowest `pid`, sorts case-insensitively), `format_running_apps()`, and `python -m lockin.app_enforcer` CLI summary. Added `tests/test_app_enforcer.py` with 7 stub-based unit tests. Updated `AI_CONTEXT.md`.

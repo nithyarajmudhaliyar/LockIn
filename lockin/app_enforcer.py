@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import sys
+import time
 
 from lockin.controller import AllowlistRuleInput
-from lockin.models import RuleTargetType
+from lockin.models import RuleTargetType, ValidationError
 
 CHROME_PWA_BUNDLE_PREFIX = "com.google.Chrome.app."
+_UTC_ZERO = timedelta(0)
+_WATCH_POLL_INTERVAL_SEC = 0.1
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,21 @@ class RunningAppInfo:
             target_value=self.bundle_id,
             display_name=self.display_name,
         )
+
+
+@dataclass(frozen=True)
+class AppActivationEvent:
+    """Normalized foreground app or Chrome PWA activation event."""
+
+    app: RunningAppInfo
+    occurred_at: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.occurred_at, datetime):
+            raise ValidationError("occurred_at must be a timezone-aware UTC datetime.")
+        offset = self.occurred_at.utcoffset()
+        if self.occurred_at.tzinfo is None or offset is None or offset != _UTC_ZERO:
+            raise ValidationError("occurred_at must be a timezone-aware UTC datetime.")
 
 
 def classify_app_target_type(bundle_id: str) -> RuleTargetType:
@@ -52,6 +72,71 @@ def _default_regular_activation_policy() -> int:
     from AppKit import NSApplicationActivationPolicyRegular
 
     return int(NSApplicationActivationPolicyRegular)
+
+
+def _default_notification_center_provider() -> object:
+    if sys.platform != "darwin":
+        raise OSError("App activation listener is only supported on macOS.")
+    from AppKit import NSWorkspace
+
+    return NSWorkspace.sharedWorkspace().notificationCenter()
+
+
+def _default_notification_name() -> str:
+    if sys.platform != "darwin":
+        raise OSError("App activation listener is only supported on macOS.")
+    from AppKit import NSWorkspaceDidActivateApplicationNotification
+
+    return str(NSWorkspaceDidActivateApplicationNotification)
+
+
+def _default_app_user_info_key() -> str:
+    if sys.platform != "darwin":
+        raise OSError("App activation listener is only supported on macOS.")
+    from AppKit import NSWorkspaceApplicationKey
+
+    return str(NSWorkspaceApplicationKey)
+
+
+def running_app_from_ns_app(
+    ns_app: object,
+    *,
+    regular_activation_policy: int | None = None,
+) -> RunningAppInfo | None:
+    """Convert an NSRunningApplication-like object into RunningAppInfo, or None if ignored."""
+    if ns_app is None:
+        return None
+    if bool(ns_app.isTerminated()):
+        return None
+
+    target_policy = (
+        regular_activation_policy
+        if regular_activation_policy is not None
+        else _default_regular_activation_policy()
+    )
+    if ns_app.activationPolicy() != target_policy:
+        return None
+
+    raw_bundle_id = ns_app.bundleIdentifier()
+    if not isinstance(raw_bundle_id, str):
+        return None
+    bundle_id = raw_bundle_id.strip()
+    if not bundle_id:
+        return None
+
+    raw_name = ns_app.localizedName()
+    display_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else bundle_id
+    )
+    return RunningAppInfo(
+        bundle_id=bundle_id,
+        display_name=display_name,
+        pid=int(ns_app.processIdentifier()),
+        target_type=classify_app_target_type(bundle_id),
+        is_active=bool(ns_app.isActive()),
+    )
 
 
 def _should_replace(existing: RunningAppInfo, candidate: RunningAppInfo) -> bool:
@@ -81,39 +166,122 @@ def discover_running_apps(
 
     by_bundle_id: dict[str, RunningAppInfo] = {}
     for app in apps:
-        if bool(app.isTerminated()):
-            continue
-        if app.activationPolicy() != target_policy:
-            continue
-
-        raw_bundle_id = app.bundleIdentifier()
-        if not isinstance(raw_bundle_id, str):
-            continue
-        bundle_id = raw_bundle_id.strip()
-        if not bundle_id or bundle_id in excluded:
-            continue
-
-        raw_name = app.localizedName()
-        display_name = (
-            raw_name.strip()
-            if isinstance(raw_name, str) and raw_name.strip()
-            else bundle_id
+        candidate = running_app_from_ns_app(
+            app, regular_activation_policy=target_policy
         )
-        candidate = RunningAppInfo(
-            bundle_id=bundle_id,
-            display_name=display_name,
-            pid=int(app.processIdentifier()),
-            target_type=classify_app_target_type(bundle_id),
-            is_active=bool(app.isActive()),
-        )
+        if candidate is None or candidate.bundle_id in excluded:
+            continue
 
-        existing = by_bundle_id.get(bundle_id)
+        existing = by_bundle_id.get(candidate.bundle_id)
         if existing is None or _should_replace(existing, candidate):
-            by_bundle_id[bundle_id] = candidate
+            by_bundle_id[candidate.bundle_id] = candidate
 
     return sorted(
         by_bundle_id.values(),
         key=lambda item: (item.display_name.casefold(), item.bundle_id),
+    )
+
+
+class ForegroundAppListener:
+    """Listens for foreground macOS app and Chrome PWA activations via NSWorkspace."""
+
+    def __init__(
+        self,
+        on_activate: Callable[[AppActivationEvent], None],
+        *,
+        notification_center_provider: Callable[[], object] | None = None,
+        notification_name: str | None = None,
+        app_user_info_key: str | None = None,
+        regular_activation_policy: int | None = None,
+        clock: Callable[[], datetime] | None = None,
+        exclude_bundle_ids: Collection[str] = (),
+    ) -> None:
+        self._on_activate = on_activate
+        self._notification_center_provider = (
+            notification_center_provider
+            if notification_center_provider is not None
+            else _default_notification_center_provider
+        )
+        self._notification_name = notification_name
+        self._app_user_info_key = app_user_info_key
+        self._regular_activation_policy = regular_activation_policy
+        self._clock = (
+            clock if clock is not None else (lambda: datetime.now(timezone.utc))
+        )
+        self._exclude_bundle_ids = frozenset(exclude_bundle_ids)
+        self._notification_center: object | None = None
+        self._observer_token: object | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._observer_token is not None
+
+    def _get_notification_name(self) -> str:
+        if self._notification_name is None:
+            self._notification_name = _default_notification_name()
+        return self._notification_name
+
+    def _get_app_user_info_key(self) -> str:
+        if self._app_user_info_key is None:
+            self._app_user_info_key = _default_app_user_info_key()
+        return self._app_user_info_key
+
+    def start(self) -> None:
+        """Register the activation observer idempotently."""
+        if self._observer_token is not None:
+            return
+        center = self._notification_center_provider()
+        name = self._get_notification_name()
+        token = center.addObserverForName_object_queue_usingBlock_(
+            name,
+            None,
+            None,
+            self.handle_notification,
+        )
+        self._notification_center = center
+        self._observer_token = token
+
+    def stop(self) -> None:
+        """Unregister the activation observer idempotently."""
+        token = self._observer_token
+        center = self._notification_center
+        self._observer_token = None
+        self._notification_center = None
+        if center is not None and token is not None:
+            center.removeObserver_(token)
+
+    def __enter__(self) -> ForegroundAppListener:
+        self.start()
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.stop()
+
+    def handle_notification(self, notification: object) -> None:
+        """Extract the activated app from an NSNotification and invoke on_activate."""
+        if notification is None:
+            return
+        user_info = notification.userInfo()
+        if not user_info or not hasattr(user_info, "get"):
+            return
+        ns_app = user_info.get(self._get_app_user_info_key())
+        if ns_app is None:
+            return
+        info = running_app_from_ns_app(
+            ns_app, regular_activation_policy=self._regular_activation_policy
+        )
+        if info is None or info.bundle_id in self._exclude_bundle_ids:
+            return
+        event = AppActivationEvent(app=info, occurred_at=self._clock())
+        self._on_activate(event)
+
+
+def format_activation_event(event: AppActivationEvent) -> str:
+    """Format one foreground app activation event for CLI output."""
+    ts = event.occurred_at.isoformat(timespec="milliseconds")
+    return (
+        f"{ts} | {event.app.display_name} ({event.app.bundle_id}) "
+        f"[{event.app.target_type.value}]"
     )
 
 
@@ -137,7 +305,57 @@ def format_running_apps(apps: Sequence[RunningAppInfo]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def _watch_foreground_apps(duration_sec: float) -> int:
+    from Foundation import NSDate, NSRunLoop
+
+    def _on_activate(event: AppActivationEvent) -> None:
+        print(format_activation_event(event), flush=True)
+
+    run_loop = NSRunLoop.currentRunLoop()
+    deadline = time.monotonic() + duration_sec if duration_sec > 0 else None
+    mode = (
+        f"for {duration_sec:.1f}s" if duration_sec > 0 else "until Ctrl+C"
+    )
+    print(f"Watching foreground app switches {mode}...", flush=True)
+
+    with ForegroundAppListener(on_activate=_on_activate):
+        try:
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    step = min(_WATCH_POLL_INTERVAL_SEC, remaining)
+                else:
+                    step = _WATCH_POLL_INTERVAL_SEC
+                run_loop.runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(step))
+        except KeyboardInterrupt:
+            pass
+
+    print("Stopped watching foreground app switches.", flush=True)
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Discover running macOS apps/Chrome PWAs or watch foreground switches."
+    )
+    parser.add_argument(
+        "--watch",
+        nargs="?",
+        const=0.0,
+        default=None,
+        type=float,
+        metavar="SECONDS",
+        help="Watch foreground app switches for SECONDS (0 or omitted = until Ctrl+C).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.watch is not None:
+        if args.watch < 0:
+            parser.error("--watch SECONDS must be >= 0.")
+        return _watch_foreground_apps(args.watch)
+
     apps = discover_running_apps()
     print(format_running_apps(apps))
     return 0
