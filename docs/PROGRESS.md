@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 31 December 2026 — M2.4: Non-destructive app hiding and focus snap-back
+
+- Completed: Extended `lockin/app_enforcer.py` (preserving M2.2/M2.3 APIs and non-destructive CLI behavior) with `EnforcementDecision` (`ALLOWED`, `HIDDEN`, `IGNORED`), frozen `AppEnforcementResult`, bundle-ID normalization, lazy `AppKit.NSApplicationActivateIgnoringOtherApps` helper, and `AppFocusGuard` (validates non-empty `allowed_bundle_ids` on init and `update_allowed_bundle_ids()`, clears stale `last_allowed_bundle_id` when removed, ignores `self_bundle_ids`, calls only `hide()` — never `terminate()`/`forceTerminate()` — snaps back via `activateWithOptions_()` preferring `last_allowed_bundle_id` then deterministic running allowed app, catches macOS/provider errors safely, and records `latency_ms`). Expanded `tests/test_app_enforcer.py` with 6 stubbed unit tests (17 total in file). Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -v` passed with exit code `0` (`collected 92 items`, `92 passed in 0.16s` on Python 3.12.12 / pytest 9.2.0 — 17 in `tests/test_app_enforcer.py`, 16 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 15 in `tests/test_permissions.py`, 8 in `tests/test_storage.py`).
+- Still untested: Live macOS `hide()`/`activateWithOptions_()` behavior, `SessionController` enforcement wiring and `BLOCKED_APP` SQLite logging, Google Chrome AppleScript tab polling, `osascript` CPU overhead (`N02`), and `rumps` menu bar UI do not exist yet.
+- Blocker: Accessibility permission was `DENIED` in M2.1 for the host terminal/Python process — enable it in System Settings → Privacy & Security → Accessibility (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) for live macOS hiding/snap-back verification. Owner: Project maintainer.
+- Next action: `M2.5: Wire AppEnforcer to SessionController and log BLOCKED_APP events`. Owner: Project maintainer.
+- Related decisions: D01, D06.
+
 ## 30 December 2026 — M2.3: Foreground app-switch listener
 
 - Completed: Extended `lockin/app_enforcer.py` by extracting `running_app_from_ns_app()` (reused by `discover_running_apps()`), adding UTC-validated frozen `AppActivationEvent`, implementing `ForegroundAppListener` (lazy `AppKit` imports, PyObjC `addObserverForName_object_queue_usingBlock_` observer, idempotent `start()`/`stop()`, `is_running`, context manager, safe `handle_notification()` ignoring missing `userInfo`/keys/non-regular/terminated/blank/excluded apps), `format_activation_event()`, and optional `--watch [SECONDS]` CLI mode running `NSRunLoop` in `0.1s` intervals with clean Ctrl+C/timeout teardown. Expanded `tests/test_app_enforcer.py` with 4 new pure-Python stubbed unit tests (11 total in file). Updated `AI_CONTEXT.md`.

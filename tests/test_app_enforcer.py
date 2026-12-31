@@ -10,7 +10,9 @@ import pytest
 
 from lockin.app_enforcer import (
     AppActivationEvent,
+    AppFocusGuard,
     CHROME_PWA_BUNDLE_PREFIX,
+    EnforcementDecision,
     ForegroundAppListener,
     RunningAppInfo,
     classify_app_target_type,
@@ -402,3 +404,266 @@ def test_listener_ignores_invalid_background_terminated_and_excluded_notificatio
         )
 
     assert received == []
+
+
+class _ControllableFakeApp(_FakeRunningApp):
+    def __init__(
+        self,
+        bundle_id: str,
+        name: str,
+        pid: int,
+        *,
+        policy: int = _POLICY_REGULAR,
+        terminated: bool = False,
+        active: bool = False,
+        hide_result: bool = True,
+        hide_error: Exception | None = None,
+        activate_result: bool = True,
+        activate_error: Exception | None = None,
+    ) -> None:
+        super().__init__(
+            bundle_id=bundle_id,
+            name=name,
+            pid=pid,
+            policy=policy,
+            terminated=terminated,
+            active=active,
+        )
+        self.hide_result = hide_result
+        self.hide_error = hide_error
+        self.activate_result = activate_result
+        self.activate_error = activate_error
+        self.hide_calls = 0
+        self.activate_calls: list[int] = []
+        self.terminate_calls = 0
+        self.force_terminate_calls = 0
+
+    def hide(self) -> bool:
+        self.hide_calls += 1
+        if self.hide_error is not None:
+            raise self.hide_error
+        return self.hide_result
+
+    def activateWithOptions_(self, options: int) -> bool:
+        self.activate_calls.append(options)
+        if self.activate_error is not None:
+            raise self.activate_error
+        return self.activate_result
+
+    def terminate(self) -> bool:
+        self.terminate_calls += 1
+        raise AssertionError("terminate() must never be called by LockIn")
+
+    def forceTerminate(self) -> bool:
+        self.force_terminate_calls += 1
+        raise AssertionError("forceTerminate() must never be called by LockIn")
+
+
+class _FakeMonotonicClock:
+    def __init__(self, values: list[float]) -> None:
+        self._values = list(values)
+        self._index = 0
+
+    def __call__(self) -> float:
+        value = self._values[min(self._index, len(self._values) - 1)]
+        self._index += 1
+        return value
+
+
+def _event_for(app: _ControllableFakeApp, minute: int = 30) -> AppActivationEvent:
+    info = running_app_from_ns_app(app, regular_activation_policy=_POLICY_REGULAR)
+    assert info is not None
+    return AppActivationEvent(app=info, occurred_at=_utc(12, minute))
+
+
+def test_focus_guard_rejects_empty_allowed_bundle_ids() -> None:
+    with pytest.raises(ValidationError):
+        AppFocusGuard([], regular_activation_policy=_POLICY_REGULAR, activate_options=2)
+    with pytest.raises(ValidationError):
+        AppFocusGuard(["   ", ""], regular_activation_policy=_POLICY_REGULAR, activate_options=2)
+
+    guard = AppFocusGuard(
+        ["  com.microsoft.VSCode  "],
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+    assert guard.allowed_bundle_ids == frozenset({"com.microsoft.VSCode"})
+
+    with pytest.raises(ValidationError):
+        guard.update_allowed_bundle_ids(["   "])
+    assert guard.allowed_bundle_ids == frozenset({"com.microsoft.VSCode"})
+
+
+def test_focus_guard_allows_and_ignores_self() -> None:
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 10)
+    lockin = _ControllableFakeApp("com.lockin.app", "LockIn", 20)
+    guard = AppFocusGuard(
+        ["com.microsoft.VSCode"],
+        self_bundle_ids=["com.lockin.app"],
+        running_apps_provider=lambda: [vscode, lockin],
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+
+    allowed_res = guard.enforce_event(_event_for(vscode, 1))
+    assert allowed_res.decision == EnforcementDecision.ALLOWED
+    assert allowed_res.hidden_ok is False
+    assert guard.last_allowed_bundle_id == "com.microsoft.VSCode"
+    assert vscode.hide_calls == 0
+
+    self_res = guard.enforce_event(_event_for(lockin, 2))
+    assert self_res.decision == EnforcementDecision.IGNORED
+    assert self_res.hidden_ok is False
+    assert guard.last_allowed_bundle_id == "com.microsoft.VSCode"
+    assert lockin.hide_calls == 0
+
+
+def test_focus_guard_hides_unallowed_app_and_pwa_without_terminating() -> None:
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 10)
+    notes = _ControllableFakeApp("com.apple.Notes", "Notes", 11)
+    slack = _ControllableFakeApp("com.tinyspeck.slackmacgap", "Slack", 20)
+    pwa_id = f"{CHROME_PWA_BUNDLE_PREFIX}social"
+    social_pwa = _ControllableFakeApp(pwa_id, "Social", 30)
+    clock = _FakeMonotonicClock([10.0, 10.0125, 20.0, 20.008])
+
+    guard = AppFocusGuard(
+        ["com.microsoft.VSCode", "com.apple.Notes"],
+        running_apps_provider=lambda: [notes, vscode, slack, social_pwa],
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+        monotonic_clock=clock,
+    )
+
+    # Record VS Code as last allowed app (even though Notes sorts earlier alphabetically).
+    guard.enforce_event(_event_for(vscode, 0))
+
+    res_app = guard.enforce_event(_event_for(slack, 1))
+    assert res_app.decision == EnforcementDecision.HIDDEN
+    assert res_app.hidden_ok is True
+    assert res_app.snap_back_bundle_id == "com.microsoft.VSCode"
+    assert res_app.snap_back_ok is True
+    assert res_app.latency_ms == pytest.approx(12.5)
+    assert slack.hide_calls == 1
+    assert slack.terminate_calls == 0
+    assert slack.force_terminate_calls == 0
+    assert vscode.activate_calls == [2]
+
+    res_pwa = guard.enforce_event(_event_for(social_pwa, 2))
+    assert res_pwa.decision == EnforcementDecision.HIDDEN
+    assert res_pwa.hidden_ok is True
+    assert res_pwa.snap_back_bundle_id == "com.microsoft.VSCode"
+    assert res_pwa.snap_back_ok is True
+    assert res_pwa.latency_ms == pytest.approx(8.0)
+    assert social_pwa.hide_calls == 1
+    assert social_pwa.terminate_calls == 0
+    assert social_pwa.force_terminate_calls == 0
+    assert vscode.activate_calls == [2, 2]
+
+
+def test_focus_guard_snap_back_fallback_and_no_allowed_running() -> None:
+    alpha = _ControllableFakeApp("com.example.Alpha", "alpha", 10)
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 11)
+    slack = _ControllableFakeApp("com.tinyspeck.slackmacgap", "Slack", 20)
+    running: list[_ControllableFakeApp] = [vscode, alpha, slack]
+
+    guard = AppFocusGuard(
+        ["com.microsoft.VSCode", "com.example.Alpha"],
+        running_apps_provider=lambda: running,
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+
+    # No last_allowed_bundle_id yet -> deterministic alphabetical fallback picks Alpha.
+    first_hide = guard.enforce_event(_event_for(slack, 1))
+    assert first_hide.snap_back_bundle_id == "com.example.Alpha"
+    assert first_hide.snap_back_ok is True
+    assert alpha.activate_calls == [2]
+
+    # Set VS Code as last allowed, then simulate VS Code quitting -> falls back to Alpha.
+    guard.enforce_event(_event_for(vscode, 2))
+    running = [alpha, slack]
+    second_hide = guard.enforce_event(_event_for(slack, 3))
+    assert second_hide.snap_back_bundle_id == "com.example.Alpha"
+    assert second_hide.snap_back_ok is True
+    assert alpha.activate_calls == [2, 2]
+
+    # Zero allowed apps running -> still hides Slack cleanly with no snap-back target.
+    running = [slack]
+    third_hide = guard.enforce_event(_event_for(slack, 4))
+    assert third_hide.decision == EnforcementDecision.HIDDEN
+    assert third_hide.hidden_ok is True
+    assert third_hide.snap_back_bundle_id is None
+    assert third_hide.snap_back_ok is False
+
+
+def test_focus_guard_dynamic_allowlist_update() -> None:
+    pwa_id = f"{CHROME_PWA_BUNDLE_PREFIX}gmail"
+    gmail_pwa = _ControllableFakeApp(pwa_id, "Gmail", 10)
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 11)
+    notes = _ControllableFakeApp("com.apple.Notes", "Notes", 12)
+
+    guard = AppFocusGuard(
+        ["com.microsoft.VSCode", "com.apple.Notes"],
+        running_apps_provider=lambda: [gmail_pwa, vscode, notes],
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+
+    guard.enforce_event(_event_for(vscode, 0))
+    assert guard.last_allowed_bundle_id == "com.microsoft.VSCode"
+
+    # Emergency pass allows Gmail PWA and removes VS Code.
+    guard.update_allowed_bundle_ids([pwa_id, "com.apple.Notes"])
+    assert guard.last_allowed_bundle_id is None
+
+    pwa_res = guard.enforce_event(_event_for(gmail_pwa, 1))
+    assert pwa_res.decision == EnforcementDecision.ALLOWED
+    assert gmail_pwa.hide_calls == 0
+
+    vscode_res = guard.enforce_event(_event_for(vscode, 2))
+    assert vscode_res.decision == EnforcementDecision.HIDDEN
+    assert vscode_res.hidden_ok is True
+    assert vscode_res.snap_back_bundle_id == pwa_id
+
+
+def test_focus_guard_handles_hide_activate_and_provider_errors() -> None:
+    vscode = _ControllableFakeApp(
+        "com.microsoft.VSCode",
+        "VS Code",
+        10,
+        activate_error=RuntimeError("activate failed"),
+    )
+    slack = _ControllableFakeApp(
+        "com.tinyspeck.slackmacgap",
+        "Slack",
+        20,
+        hide_error=RuntimeError("hide failed"),
+    )
+    guard = AppFocusGuard(
+        ["com.microsoft.VSCode"],
+        running_apps_provider=lambda: [vscode, slack],
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+    res = guard.enforce_event(_event_for(slack, 1))
+    assert res.decision == EnforcementDecision.HIDDEN
+    assert res.hidden_ok is False
+    assert res.snap_back_bundle_id == "com.microsoft.VSCode"
+    assert res.snap_back_ok is False
+    assert res.latency_ms is not None and res.latency_ms >= 0.0
+
+    def _broken_provider() -> list[object]:
+        raise RuntimeError("workspace unavailable")
+
+    direct_slack = _ControllableFakeApp("com.tinyspeck.slackmacgap", "Slack", 21)
+    guard_broken = AppFocusGuard(
+        ["com.microsoft.VSCode"],
+        running_apps_provider=_broken_provider,
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+    )
+    res_direct = guard_broken.enforce_event(_event_for(direct_slack, 2), ns_app=direct_slack)
+    assert res_direct.decision == EnforcementDecision.HIDDEN
+    assert res_direct.hidden_ok is True
+    assert res_direct.snap_back_bundle_id is None
+    assert res_direct.snap_back_ok is False

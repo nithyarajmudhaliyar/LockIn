@@ -1,4 +1,4 @@
-"""macOS running app and Chrome PWA discovery for LockIn."""
+"""macOS app/PWA discovery, activation listener, and non-destructive focus guard for LockIn."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 import sys
 import time
 
@@ -49,6 +50,25 @@ class AppActivationEvent:
         offset = self.occurred_at.utcoffset()
         if self.occurred_at.tzinfo is None or offset is None or offset != _UTC_ZERO:
             raise ValidationError("occurred_at must be a timezone-aware UTC datetime.")
+
+
+class EnforcementDecision(StrEnum):
+    ALLOWED = "ALLOWED"
+    HIDDEN = "HIDDEN"
+    IGNORED = "IGNORED"
+
+
+@dataclass(frozen=True)
+class AppEnforcementResult:
+    """Outcome of enforcing allowlist rules on a foreground activation event."""
+
+    decision: EnforcementDecision
+    app: RunningAppInfo
+    occurred_at: datetime
+    hidden_ok: bool = False
+    snap_back_bundle_id: str | None = None
+    snap_back_ok: bool = False
+    latency_ms: float | None = None
 
 
 def classify_app_target_type(bundle_id: str) -> RuleTargetType:
@@ -96,6 +116,34 @@ def _default_app_user_info_key() -> str:
     from AppKit import NSWorkspaceApplicationKey
 
     return str(NSWorkspaceApplicationKey)
+
+
+def _default_activate_options() -> int:
+    if sys.platform != "darwin":
+        raise OSError("App activation is only supported on macOS.")
+    from AppKit import NSApplicationActivateIgnoringOtherApps
+
+    return int(NSApplicationActivateIgnoringOtherApps)
+
+
+def _normalize_bundle_ids(
+    bundle_ids: Collection[str],
+    field_name: str,
+    *,
+    require_non_empty: bool,
+) -> frozenset[str]:
+    normalized: set[str] = set()
+    for item in bundle_ids:
+        if not isinstance(item, str):
+            raise ValidationError(f"{field_name} entries must be strings.")
+        stripped = item.strip()
+        if stripped:
+            normalized.add(stripped)
+    if require_non_empty and not normalized:
+        raise ValidationError(
+            f"{field_name} must contain at least one non-empty bundle ID."
+        )
+    return frozenset(normalized)
 
 
 def running_app_from_ns_app(
@@ -283,6 +331,175 @@ def format_activation_event(event: AppActivationEvent) -> str:
         f"{ts} | {event.app.display_name} ({event.app.bundle_id}) "
         f"[{event.app.target_type.value}]"
     )
+
+
+class AppFocusGuard:
+    """Non-destructively hides unallowed apps/PWAs and snaps focus back."""
+
+    def __init__(
+        self,
+        allowed_bundle_ids: Collection[str],
+        *,
+        self_bundle_ids: Collection[str] = (),
+        running_apps_provider: Callable[[], Sequence[object]] | None = None,
+        regular_activation_policy: int | None = None,
+        activate_options: int | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._allowed_bundle_ids = _normalize_bundle_ids(
+            allowed_bundle_ids, "allowed_bundle_ids", require_non_empty=True
+        )
+        self._self_bundle_ids = _normalize_bundle_ids(
+            self_bundle_ids, "self_bundle_ids", require_non_empty=False
+        )
+        self._running_apps_provider = (
+            running_apps_provider
+            if running_apps_provider is not None
+            else _default_running_apps_provider
+        )
+        self._regular_activation_policy = regular_activation_policy
+        self._activate_options = activate_options
+        self._monotonic_clock = (
+            monotonic_clock if monotonic_clock is not None else time.monotonic
+        )
+        self._last_allowed_bundle_id: str | None = None
+
+    @property
+    def allowed_bundle_ids(self) -> frozenset[str]:
+        return self._allowed_bundle_ids
+
+    @property
+    def last_allowed_bundle_id(self) -> str | None:
+        return self._last_allowed_bundle_id
+
+    def update_allowed_bundle_ids(self, bundle_ids: Collection[str]) -> None:
+        """Replace allowed bundle IDs dynamically (e.g., for Emergency Passes)."""
+        normalized = _normalize_bundle_ids(
+            bundle_ids, "allowed_bundle_ids", require_non_empty=True
+        )
+        self._allowed_bundle_ids = normalized
+        if self._last_allowed_bundle_id not in normalized:
+            self._last_allowed_bundle_id = None
+
+    def _get_activate_options(self) -> int:
+        if self._activate_options is None:
+            self._activate_options = _default_activate_options()
+        return self._activate_options
+
+    def _find_running_candidates(self) -> list[tuple[RunningAppInfo, object]]:
+        target_policy = (
+            self._regular_activation_policy
+            if self._regular_activation_policy is not None
+            else _default_regular_activation_policy()
+        )
+        by_bundle_id: dict[str, tuple[RunningAppInfo, object]] = {}
+        for ns_obj in self._running_apps_provider():
+            info = running_app_from_ns_app(
+                ns_obj, regular_activation_policy=target_policy
+            )
+            if info is None:
+                continue
+            existing = by_bundle_id.get(info.bundle_id)
+            if existing is None or _should_replace(existing[0], info):
+                by_bundle_id[info.bundle_id] = (info, ns_obj)
+        return list(by_bundle_id.values())
+
+    @staticmethod
+    def _select_target_ns_app(
+        event_app: RunningAppInfo,
+        passed_ns_app: object | None,
+        candidates: Sequence[tuple[RunningAppInfo, object]],
+    ) -> object | None:
+        if passed_ns_app is not None:
+            return passed_ns_app
+        for info, ns_obj in candidates:
+            if info.bundle_id == event_app.bundle_id and info.pid == event_app.pid:
+                return ns_obj
+        for info, ns_obj in candidates:
+            if info.bundle_id == event_app.bundle_id:
+                return ns_obj
+        return None
+
+    def _select_snap_back_target(
+        self,
+        candidates: Sequence[tuple[RunningAppInfo, object]],
+    ) -> tuple[RunningAppInfo, object] | None:
+        allowed_candidates = [
+            entry
+            for entry in candidates
+            if entry[0].bundle_id in self._allowed_bundle_ids
+        ]
+        if not allowed_candidates:
+            return None
+        if self._last_allowed_bundle_id is not None:
+            for entry in allowed_candidates:
+                if entry[0].bundle_id == self._last_allowed_bundle_id:
+                    return entry
+        return min(
+            allowed_candidates,
+            key=lambda entry: (entry[0].display_name.casefold(), entry[0].bundle_id),
+        )
+
+    def enforce_event(
+        self,
+        event: AppActivationEvent,
+        *,
+        ns_app: object | None = None,
+    ) -> AppEnforcementResult:
+        """Apply allowlist enforcement non-destructively (hide only, never terminate)."""
+        bundle_id = event.app.bundle_id
+        if bundle_id in self._self_bundle_ids:
+            return AppEnforcementResult(
+                decision=EnforcementDecision.IGNORED,
+                app=event.app,
+                occurred_at=event.occurred_at,
+            )
+
+        if bundle_id in self._allowed_bundle_ids:
+            self._last_allowed_bundle_id = bundle_id
+            return AppEnforcementResult(
+                decision=EnforcementDecision.ALLOWED,
+                app=event.app,
+                occurred_at=event.occurred_at,
+            )
+
+        started = self._monotonic_clock()
+        try:
+            candidates = self._find_running_candidates()
+        except Exception:
+            candidates = []
+
+        target_ns_app = self._select_target_ns_app(event.app, ns_app, candidates)
+        hidden_ok = False
+        if target_ns_app is not None:
+            try:
+                hidden_ok = bool(target_ns_app.hide())
+            except Exception:
+                hidden_ok = False
+
+        snap_back_bundle_id: str | None = None
+        snap_back_ok = False
+        snap_target = self._select_snap_back_target(candidates)
+        if snap_target is not None:
+            snap_info, snap_ns_app = snap_target
+            snap_back_bundle_id = snap_info.bundle_id
+            try:
+                snap_back_ok = bool(
+                    snap_ns_app.activateWithOptions_(self._get_activate_options())
+                )
+            except Exception:
+                snap_back_ok = False
+
+        latency_ms = max(0.0, (self._monotonic_clock() - started) * 1000.0)
+        return AppEnforcementResult(
+            decision=EnforcementDecision.HIDDEN,
+            app=event.app,
+            occurred_at=event.occurred_at,
+            hidden_ok=hidden_ok,
+            snap_back_bundle_id=snap_back_bundle_id,
+            snap_back_ok=snap_back_ok,
+            latency_ms=latency_ms,
+        )
 
 
 def format_running_apps(apps: Sequence[RunningAppInfo]) -> str:
