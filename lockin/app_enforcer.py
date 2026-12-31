@@ -7,11 +7,24 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
+from pathlib import Path
 import sys
+import tempfile
 import time
 
-from lockin.controller import AllowlistRuleInput
-from lockin.models import RuleTargetType, ValidationError
+from lockin.controller import AllowlistRuleInput, SessionController
+from lockin.models import (
+    AllowlistRule,
+    ConflictError,
+    EmergencyPass,
+    EventType,
+    PassStatus,
+    RuleTargetType,
+    SessionStatus,
+    ValidationError,
+)
+from lockin.permissions import CHROME_BUNDLE_ID
+from lockin.storage import Database
 
 CHROME_PWA_BUNDLE_PREFIX = "com.google.Chrome.app."
 _UTC_ZERO = timedelta(0)
@@ -76,6 +89,30 @@ def classify_app_target_type(bundle_id: str) -> RuleTargetType:
     if bundle_id.startswith(CHROME_PWA_BUNDLE_PREFIX):
         return RuleTargetType.PWA
     return RuleTargetType.APP
+
+
+def derive_allowed_bundle_ids(
+    rules: Sequence[AllowlistRule],
+    active_pass: EmergencyPass | None = None,
+) -> set[str]:
+    """Compute effective allowed bundle IDs from session rules and any active pass."""
+    allowed: set[str] = set()
+    for rule in rules:
+        if rule.target_type in (RuleTargetType.APP, RuleTargetType.PWA):
+            allowed.add(rule.target_value)
+        elif rule.target_type in (RuleTargetType.TAB_URL, RuleTargetType.DOMAIN):
+            allowed.add(CHROME_BUNDLE_ID)
+
+    if active_pass is not None and active_pass.status in (
+        PassStatus.ACTIVE,
+        PassStatus.EXTENDED,
+    ):
+        if active_pass.target_bundle_id is not None:
+            allowed.add(active_pass.target_bundle_id)
+        if active_pass.target_domain is not None:
+            allowed.add(CHROME_BUNDLE_ID)
+
+    return allowed
 
 
 def _default_running_apps_provider() -> Sequence[object]:
@@ -243,8 +280,10 @@ class ForegroundAppListener:
         regular_activation_policy: int | None = None,
         clock: Callable[[], datetime] | None = None,
         exclude_bundle_ids: Collection[str] = (),
+        on_activate_with_ns_app: Callable[[AppActivationEvent, object], None] | None = None,
     ) -> None:
         self._on_activate = on_activate
+        self._on_activate_with_ns_app = on_activate_with_ns_app
         self._notification_center_provider = (
             notification_center_provider
             if notification_center_provider is not None
@@ -322,6 +361,8 @@ class ForegroundAppListener:
             return
         event = AppActivationEvent(app=info, occurred_at=self._clock())
         self._on_activate(event)
+        if self._on_activate_with_ns_app is not None:
+            self._on_activate_with_ns_app(event, ns_app)
 
 
 def format_activation_event(event: AppActivationEvent) -> str:
@@ -502,6 +543,146 @@ class AppFocusGuard:
         )
 
 
+class AppEnforcer:
+    """Coordinates SessionController, ForegroundAppListener, and AppFocusGuard."""
+
+    def __init__(
+        self,
+        controller: SessionController,
+        *,
+        self_bundle_ids: Collection[str] = (),
+        on_enforcement: Callable[[AppEnforcementResult], None] | None = None,
+        running_apps_provider: Callable[[], Sequence[object]] | None = None,
+        notification_center_provider: Callable[[], object] | None = None,
+        notification_name: str | None = None,
+        app_user_info_key: str | None = None,
+        regular_activation_policy: int | None = None,
+        activate_options: int | None = None,
+        clock: Callable[[], datetime] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._controller = controller
+        self._self_bundle_ids = _normalize_bundle_ids(
+            self_bundle_ids, "self_bundle_ids", require_non_empty=False
+        )
+        self._on_enforcement = on_enforcement
+        self._running_apps_provider = running_apps_provider
+        self._notification_center_provider = notification_center_provider
+        self._notification_name = notification_name
+        self._app_user_info_key = app_user_info_key
+        self._regular_activation_policy = regular_activation_policy
+        self._activate_options = activate_options
+        self._clock = clock
+        self._monotonic_clock = monotonic_clock
+        self._session_id: str | None = None
+        self._guard: AppFocusGuard | None = None
+        self._listener: ForegroundAppListener | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._listener is not None and self._listener.is_running
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    def _compute_allowed_bundle_ids(self, session_id: str) -> set[str]:
+        rules = self._controller.get_session_rules(session_id)
+        active_pass = self._controller.get_active_pass(session_id)
+        return derive_allowed_bundle_ids(rules, active_pass)
+
+    def start(self, session_id: str) -> None:
+        """Start enforcing the allowlist for an ACTIVE session."""
+        if self.is_running:
+            if self._session_id == session_id:
+                self.refresh_allowlist()
+                return
+            raise ConflictError(
+                f"AppEnforcer is already running for session {self._session_id}."
+            )
+
+        session = self._controller.get_session(session_id)
+        if session.status != SessionStatus.ACTIVE:
+            raise ConflictError(
+                f"Cannot start app enforcement for session in status {session.status}."
+            )
+
+        allowed = self._compute_allowed_bundle_ids(session.session_id)
+        guard = AppFocusGuard(
+            allowed,
+            self_bundle_ids=self._self_bundle_ids,
+            running_apps_provider=self._running_apps_provider,
+            regular_activation_policy=self._regular_activation_policy,
+            activate_options=self._activate_options,
+            monotonic_clock=self._monotonic_clock,
+        )
+        listener = ForegroundAppListener(
+            on_activate=lambda _event: None,
+            on_activate_with_ns_app=self._handle_activation,
+            notification_center_provider=self._notification_center_provider,
+            notification_name=self._notification_name,
+            app_user_info_key=self._app_user_info_key,
+            regular_activation_policy=self._regular_activation_policy,
+            clock=self._clock,
+        )
+        self._session_id = session.session_id
+        self._guard = guard
+        self._listener = listener
+        try:
+            listener.start()
+        except Exception:
+            self._session_id = None
+            self._guard = None
+            self._listener = None
+            raise
+
+    def refresh_allowlist(self) -> frozenset[str]:
+        """Re-read session rules and active pass from the controller and update guard."""
+        if not self.is_running or self._session_id is None or self._guard is None:
+            raise ConflictError("AppEnforcer is not running.")
+        allowed = self._compute_allowed_bundle_ids(self._session_id)
+        self._guard.update_allowed_bundle_ids(allowed)
+        return self._guard.allowed_bundle_ids
+
+    def _handle_activation(self, event: AppActivationEvent, ns_app: object) -> None:
+        guard = self._guard
+        session_id = self._session_id
+        if guard is None or session_id is None:
+            return
+
+        result = guard.enforce_event(event, ns_app=ns_app)
+        if result.decision == EnforcementDecision.HIDDEN:
+            try:
+                self._controller.log_event(
+                    session_id,
+                    EventType.BLOCKED_APP,
+                    result.app.bundle_id,
+                )
+            except Exception:
+                pass
+
+        if self._on_enforcement is not None:
+            try:
+                self._on_enforcement(result)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        """Stop listening and clear active enforcement state idempotently."""
+        listener = self._listener
+        self._listener = None
+        self._guard = None
+        self._session_id = None
+        if listener is not None:
+            listener.stop()
+
+    def __enter__(self) -> AppEnforcer:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.stop()
+
+
 def format_running_apps(apps: Sequence[RunningAppInfo]) -> str:
     """Format discovered apps and Chrome PWAs into grouped CLI output."""
     regular_apps = [app for app in apps if app.target_type == RuleTargetType.APP]
@@ -553,9 +734,70 @@ def _watch_foreground_apps(duration_sec: float) -> int:
     return 0
 
 
+def _run_enforcer_cli(allow_bundle_ids: Sequence[str], duration_sec: float) -> int:
+    from Foundation import NSDate, NSRunLoop
+
+    rules = [
+        AllowlistRuleInput(
+            target_type=classify_app_target_type(bundle_id),
+            target_value=bundle_id,
+            display_name=bundle_id,
+        )
+        for bundle_id in dict.fromkeys(b.strip() for b in allow_bundle_ids if b.strip())
+    ]
+    if not rules:
+        print("No valid bundle IDs supplied for --enforce.", flush=True)
+        return 2
+
+    def _on_enforcement(result: AppEnforcementResult) -> None:
+        latency = f"{result.latency_ms:.1f}ms" if result.latency_ms is not None else "-"
+        print(
+            f"{result.decision.value} | {result.app.bundle_id} | "
+            f"hidden={result.hidden_ok} snap_back={result.snap_back_bundle_id} "
+            f"latency={latency}",
+            flush=True,
+        )
+
+    run_loop = NSRunLoop.currentRunLoop()
+    deadline = time.monotonic() + duration_sec if duration_sec > 0 else None
+    mode = f"for {duration_sec:.1f}s" if duration_sec > 0 else "until Ctrl+C"
+    with tempfile.TemporaryDirectory(prefix="lockin-enforce-") as tmp_dir:
+        db = Database(Path(tmp_dir) / "focus.db")
+        db.initialize()
+        controller = SessionController(db)
+        session, _ = controller.start_session(
+            duration_sec=max(60, int(duration_sec) if duration_sec > 0 else 3600),
+            rules=rules,
+        )
+        print(f"Enforcing allowlist ({len(rules)} apps/PWAs) {mode}...", flush=True)
+        enforcer = AppEnforcer(controller, on_enforcement=_on_enforcement)
+        with enforcer:
+            enforcer.start(session.session_id)
+            try:
+                while True:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        step = min(_WATCH_POLL_INTERVAL_SEC, remaining)
+                    else:
+                        step = _WATCH_POLL_INTERVAL_SEC
+                    run_loop.runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(step))
+            except KeyboardInterrupt:
+                pass
+        controller.end_session(session.session_id, SessionStatus.COMPLETED)
+        blocked_count = sum(
+            1
+            for event in controller.list_session_events(session.session_id)
+            if event.event_type == EventType.BLOCKED_APP
+        )
+        print(f"Stopped enforcement. BLOCKED_APP events logged: {blocked_count}", flush=True)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Discover running macOS apps/Chrome PWAs or watch foreground switches."
+        description="Discover running macOS apps/Chrome PWAs or watch/enforce foreground switches."
     )
     parser.add_argument(
         "--watch",
@@ -566,7 +808,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="SECONDS",
         help="Watch foreground app switches for SECONDS (0 or omitted = until Ctrl+C).",
     )
+    parser.add_argument(
+        "--enforce",
+        action="store_true",
+        help="Opt-in live enforcement using a temporary SQLite DB (hides unallowed apps).",
+    )
+    parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="BUNDLE_ID",
+        help="Allowed bundle ID for --enforce (repeatable).",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Duration for --enforce (0 = until Ctrl+C).",
+    )
     args = parser.parse_args(argv)
+
+    if args.enforce and args.watch is not None:
+        parser.error("--enforce cannot be combined with --watch.")
+    if args.enforce:
+        if not args.allow:
+            parser.error("--enforce requires at least one --allow BUNDLE_ID.")
+        if args.seconds < 0:
+            parser.error("--seconds must be >= 0.")
+        return _run_enforcer_cli(args.allow, args.seconds)
 
     if args.watch is not None:
         if args.watch < 0:

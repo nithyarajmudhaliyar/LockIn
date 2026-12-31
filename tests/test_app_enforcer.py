@@ -5,24 +5,40 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from lockin.app_enforcer import (
     AppActivationEvent,
+    AppEnforcer,
+    AppEnforcementResult,
     AppFocusGuard,
     CHROME_PWA_BUNDLE_PREFIX,
     EnforcementDecision,
     ForegroundAppListener,
     RunningAppInfo,
     classify_app_target_type,
+    derive_allowed_bundle_ids,
     discover_running_apps,
     format_activation_event,
     format_running_apps,
     running_app_from_ns_app,
 )
-from lockin.controller import AllowlistRuleInput
-from lockin.models import RuleTargetType, ValidationError
+from lockin.controller import AllowlistRuleInput, SessionController
+from lockin.models import (
+    AllowlistRule,
+    ConflictError,
+    EmergencyPass,
+    EventType,
+    NotFoundError,
+    PassStatus,
+    RuleTargetType,
+    SessionStatus,
+    ValidationError,
+)
+from lockin.permissions import CHROME_BUNDLE_ID
+from lockin.storage import Database
 
 _POLICY_REGULAR = 0
 _POLICY_ACCESSORY = 1
@@ -667,3 +683,248 @@ def test_focus_guard_handles_hide_activate_and_provider_errors() -> None:
     assert res_direct.hidden_ok is True
     assert res_direct.snap_back_bundle_id is None
     assert res_direct.snap_back_ok is False
+
+
+def _new_controller(tmp_path: Path) -> SessionController:
+    db = Database(tmp_path / "focus.db")
+    db.initialize()
+    return SessionController(db, clock=lambda: _utc(13, 0))
+
+
+def test_derive_allowed_bundle_ids_rules_and_passes() -> None:
+    app_rule = AllowlistRule("r1", "s1", RuleTargetType.APP, "com.microsoft.VSCode", "VS Code")
+    pwa_rule = AllowlistRule(
+        "r2", "s1", RuleTargetType.PWA, f"{CHROME_PWA_BUNDLE_PREFIX}docs", "Docs"
+    )
+    domain_rule = AllowlistRule("r3", "s1", RuleTargetType.DOMAIN, "leetcode.com", "LeetCode")
+    tab_rule = AllowlistRule("r4", "s1", RuleTargetType.TAB_URL, "https://github.com", "GitHub")
+
+    assert derive_allowed_bundle_ids([app_rule, pwa_rule]) == {
+        "com.microsoft.VSCode",
+        f"{CHROME_PWA_BUNDLE_PREFIX}docs",
+    }
+    assert derive_allowed_bundle_ids([app_rule, domain_rule]) == {
+        "com.microsoft.VSCode",
+        CHROME_BUNDLE_ID,
+    }
+    assert derive_allowed_bundle_ids([tab_rule]) == {CHROME_BUNDLE_ID}
+
+    active_bundle_pass = EmergencyPass(
+        pass_id="p1",
+        session_id="s1",
+        request_id="req-1",
+        started_at=_utc(13, 0),
+        expires_at=_utc(13, 5),
+        status=PassStatus.ACTIVE,
+        target_bundle_id=f"{CHROME_PWA_BUNDLE_PREFIX}gmail",
+    )
+    extended_domain_pass = EmergencyPass(
+        pass_id="p2",
+        session_id="s1",
+        request_id="req-2",
+        started_at=_utc(13, 0),
+        expires_at=_utc(13, 10),
+        status=PassStatus.EXTENDED,
+        target_domain="mail.google.com",
+    )
+    expired_pass = EmergencyPass(
+        pass_id="p3",
+        session_id="s1",
+        request_id="req-3",
+        started_at=_utc(13, 0),
+        expires_at=_utc(13, 5),
+        status=PassStatus.EXPIRED,
+        target_domain="calendar.google.com",
+        target_bundle_id=f"{CHROME_PWA_BUNDLE_PREFIX}calendar",
+    )
+
+    assert derive_allowed_bundle_ids([app_rule], active_bundle_pass) == {
+        "com.microsoft.VSCode",
+        f"{CHROME_PWA_BUNDLE_PREFIX}gmail",
+    }
+    assert derive_allowed_bundle_ids([app_rule], extended_domain_pass) == {
+        "com.microsoft.VSCode",
+        CHROME_BUNDLE_ID,
+    }
+    assert derive_allowed_bundle_ids([app_rule], expired_pass) == {
+        "com.microsoft.VSCode",
+    }
+
+
+def test_app_enforcer_end_to_end_logging_and_snap_back(tmp_path: Path) -> None:
+    controller = _new_controller(tmp_path)
+    session, _ = controller.start_session(
+        3600,
+        [AllowlistRuleInput(RuleTargetType.APP, "com.microsoft.VSCode", "VS Code")],
+    )
+    center = _FakeNotificationCenter()
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 10)
+    slack = _ControllableFakeApp("com.tinyspeck.slackmacgap", "Slack", 20)
+    pwa_id = f"{CHROME_PWA_BUNDLE_PREFIX}social"
+    social_pwa = _ControllableFakeApp(pwa_id, "Social", 30)
+    lockin = _ControllableFakeApp("com.lockin.app", "LockIn", 40)
+    results: list[AppEnforcementResult] = []
+
+    enforcer = AppEnforcer(
+        controller,
+        self_bundle_ids={"com.lockin.app"},
+        on_enforcement=results.append,
+        running_apps_provider=lambda: [vscode, slack, social_pwa, lockin],
+        notification_center_provider=lambda: center,
+        notification_name=_FAKE_NOTIFICATION_NAME,
+        app_user_info_key=_FAKE_APP_KEY,
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+        clock=lambda: _utc(13, 1),
+    )
+
+    with enforcer:
+        enforcer.start(session.session_id)
+        for app in (vscode, slack, social_pwa, lockin):
+            center.emit(_FakeNotification({_FAKE_APP_KEY: app}))
+
+    assert [r.decision for r in results] == [
+        EnforcementDecision.ALLOWED,
+        EnforcementDecision.HIDDEN,
+        EnforcementDecision.HIDDEN,
+        EnforcementDecision.IGNORED,
+    ]
+    assert slack.hide_calls == 1
+    assert slack.terminate_calls == 0
+    assert slack.force_terminate_calls == 0
+    assert social_pwa.hide_calls == 1
+    assert social_pwa.terminate_calls == 0
+    assert social_pwa.force_terminate_calls == 0
+    assert vscode.activate_calls == [2, 2]
+    assert lockin.hide_calls == 0
+
+    events = controller.list_session_events(session.session_id)
+    assert [(e.event_type, e.target_label) for e in events] == [
+        (EventType.BLOCKED_APP, "com.tinyspeck.slackmacgap"),
+        (EventType.BLOCKED_APP, pwa_id),
+    ]
+
+
+def test_app_enforcer_dynamic_pass_refresh(tmp_path: Path) -> None:
+    controller = _new_controller(tmp_path)
+    pwa_id = f"{CHROME_PWA_BUNDLE_PREFIX}gmail"
+    session, _ = controller.start_session(
+        3600,
+        [AllowlistRuleInput(RuleTargetType.APP, "com.microsoft.VSCode", "VS Code")],
+    )
+    center = _FakeNotificationCenter()
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 10)
+    gmail_pwa = _ControllableFakeApp(pwa_id, "Gmail", 20)
+    results: list[AppEnforcementResult] = []
+
+    enforcer = AppEnforcer(
+        controller,
+        on_enforcement=results.append,
+        running_apps_provider=lambda: [vscode, gmail_pwa],
+        notification_center_provider=lambda: center,
+        notification_name=_FAKE_NOTIFICATION_NAME,
+        app_user_info_key=_FAKE_APP_KEY,
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+        clock=lambda: _utc(13, 2),
+    )
+
+    with enforcer:
+        enforcer.start(session.session_id)
+        active_pass = controller.activate_emergency_pass(
+            session.session_id,
+            request_id="req-gmail",
+            target_bundle_id=pwa_id,
+        ).emergency_pass
+
+        updated = enforcer.refresh_allowlist()
+        assert pwa_id in updated
+
+        center.emit(_FakeNotification({_FAKE_APP_KEY: gmail_pwa}))
+        assert results[-1].decision == EnforcementDecision.ALLOWED
+        assert gmail_pwa.hide_calls == 0
+
+        controller.expire_emergency_pass(active_pass.pass_id)
+        after_expiry = enforcer.refresh_allowlist()
+        assert pwa_id not in after_expiry
+
+        center.emit(_FakeNotification({_FAKE_APP_KEY: gmail_pwa}))
+        assert results[-1].decision == EnforcementDecision.HIDDEN
+        assert gmail_pwa.hide_calls == 1
+
+    blocked = [
+        e
+        for e in controller.list_session_events(session.session_id)
+        if e.event_type == EventType.BLOCKED_APP
+    ]
+    assert [e.target_label for e in blocked] == [pwa_id]
+
+
+def test_app_enforcer_lifecycle_idempotency_and_midflight_deletion(tmp_path: Path) -> None:
+    controller = _new_controller(tmp_path)
+    rules = [AllowlistRuleInput(RuleTargetType.APP, "com.microsoft.VSCode", "VS Code")]
+    session1, _ = controller.start_session(3600, rules)
+    center = _FakeNotificationCenter()
+    vscode = _ControllableFakeApp("com.microsoft.VSCode", "VS Code", 10)
+    slack = _ControllableFakeApp("com.tinyspeck.slackmacgap", "Slack", 20)
+    results: list[AppEnforcementResult] = []
+
+    enforcer = AppEnforcer(
+        controller,
+        on_enforcement=results.append,
+        running_apps_provider=lambda: [vscode, slack],
+        notification_center_provider=lambda: center,
+        notification_name=_FAKE_NOTIFICATION_NAME,
+        app_user_info_key=_FAKE_APP_KEY,
+        regular_activation_policy=_POLICY_REGULAR,
+        activate_options=2,
+        clock=lambda: _utc(13, 3),
+    )
+
+    with pytest.raises(ConflictError):
+        enforcer.refresh_allowlist()
+    with pytest.raises(NotFoundError):
+        enforcer.start("missing-session")
+
+    enforcer.start(session1.session_id)
+    assert enforcer.is_running
+    assert enforcer.session_id == session1.session_id
+    # Double start on same session is idempotent.
+    enforcer.start(session1.session_id)
+    assert len(center.observers) == 1
+
+    # Cannot start for a different session while running.
+    with pytest.raises(ConflictError):
+        enforcer.start("other-session")
+
+    # Ending and deleting session mid-flight must not crash the activation handler.
+    controller.end_session(session1.session_id, SessionStatus.COMPLETED)
+    controller.delete_session(session1.session_id)
+    center.emit(_FakeNotification({_FAKE_APP_KEY: slack}))
+    assert results[-1].decision == EnforcementDecision.HIDDEN
+    assert slack.hide_calls == 1
+
+    # Cannot start for an already-completed or overridden session.
+    enforcer.stop()
+    enforcer.stop()
+    assert not enforcer.is_running
+    assert enforcer.session_id is None
+    assert len(center.observers) == 0
+
+    # Notifications after stop are ignored.
+    center.emit(_FakeNotification({_FAKE_APP_KEY: slack}))
+    assert slack.hide_calls == 1
+
+    session2, _ = controller.start_session(1800, rules)
+    controller.end_session(session2.session_id, SessionStatus.COMPLETED)
+    with pytest.raises(ConflictError):
+        enforcer.start(session2.session_id)
+
+    session3, _ = controller.start_session(1800, rules)
+    controller.end_session(
+        session3.session_id,
+        SessionStatus.OVERRIDDEN,
+        override_reason="Urgent hotfix",
+    )
+    with pytest.raises(ConflictError):
+        enforcer.start(session3.session_id)
