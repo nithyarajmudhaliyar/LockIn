@@ -2,6 +2,15 @@
 
 Add the newest entry first. Keep planned work separate from completed work.
 
+## 2 January 2027 — M3.2: Open Chrome tabs discovery and domain normaliser
+
+- Completed: Created `lockin/tab_enforcer.py` with pure `urllib.parse` helpers (`normalize_domain()`, `extract_domain()`, `normalize_tab_url()`), validated frozen `ChromeTabInfo` (`window_index`/`tab_index >= 1`, `to_rule_input()` for `DOMAIN`/`TAB_URL`), read-only `LIST_CHROME_TABS_SCRIPT` using ASCII `\x1f`/`\x1e` delimiters, pure `parse_chrome_tabs_output()`, `discover_open_tabs()`, `format_open_tabs()`, and read-only `python -m lockin.tab_enforcer` CLI entrypoint. Added `tests/test_tab_enforcer.py` with 46 mocked unit tests (no real `osascript` spawned). Updated `AI_CONTEXT.md`.
+- Evidence: `.venv/bin/pytest -q` passed with exit code `0` (`162 passed in 0.17s` on Python 3.12.12 / pytest 9.2.0 — 46 in `tests/test_tab_enforcer.py`, 20 in `tests/test_applescript.py`, 21 in `tests/test_app_enforcer.py`, 16 in `tests/test_controller.py`, 36 in `tests/test_models.py`, 15 in `tests/test_permissions.py`, 8 in `tests/test_storage.py`). Live smoke test (generic counts only; no personal titles/URLs recorded): `discover_open_tabs()` succeeded with `windows=2, tabs=13, active=1, internal=0, elapsed=581.0 ms`; `.venv/bin/python -m lockin.tab_enforcer` exited with code `0`.
+- Still untested: Active-tab polling (`M3.3`), sustained `osascript` CPU overhead over a 60-minute session (`N02`), tab redirection (`M3.4`), `SessionController` `BLOCKED_TAB` enforcement wiring (`M3.5`), redirect timers and local rule checker (`M4`), `rumps` menu bar UI (`M5`), and live M2 `--enforce`.
+- Blocker: Accessibility permission was `DENIED` in M2.1 for the host terminal/Python process — enable it in System Settings → Privacy & Security → Accessibility (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) before running manual live M2 `--enforce` tests. Owner: Project maintainer.
+- Next action: `M3.3: Implement lightweight active-tab poller in lockin/tab_enforcer.py`. Owner: Project maintainer.
+- Related decisions: D02, D06.
+
 ## 31 December 2026 — M3.1: Safe osascript runner wrapper
 
 - Completed: Created `lockin/applescript.py` with structured exceptions inheriting from `LockInError` (`AppleScriptError`, `AppleScriptTimeoutError`, `AppleScriptPermissionError`, `ChromeNotRunningError`), frozen `AppleScriptResult`, `AppleScriptRunner` (validated finite positive timeouts, stdin-based `["osascript", "-", *args]` execution with no argument interpolation, lazy `AppKit.NSWorkspace` running-Chrome guard using `CHROME_BUNDLE_ID` from `lockin.permissions`, clean mapping of timeouts, `OSError`, `-1743`/auth errors, `-600`/`isn't running` errors, and generic non-zero exits), and read-only `python -m lockin.applescript` smoke entrypoint (`probe_chrome_windows()`). Added `tests/test_applescript.py` with 20 mocked unit tests (no real `osascript` spawned). Updated `AI_CONTEXT.md`.
