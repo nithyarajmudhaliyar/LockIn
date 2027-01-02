@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+import math
 import subprocess
+import threading
 
 import pytest
 
@@ -16,15 +19,21 @@ from lockin.applescript import (
 from lockin.controller import AllowlistRuleInput
 from lockin.models import RuleTargetType, ValidationError
 from lockin.tab_enforcer import (
+    ActiveTabEvent,
+    ActiveTabPoller,
     ChromeTabInfo,
     FIELD_SEPARATOR,
+    GET_ACTIVE_CHROME_TAB_SCRIPT,
     LIST_CHROME_TABS_SCRIPT,
     RECORD_SEPARATOR,
     discover_open_tabs,
     extract_domain,
+    format_active_tab_event,
     format_open_tabs,
+    get_active_tab,
     normalize_domain,
     normalize_tab_url,
+    parse_active_tab_output,
     parse_chrome_tabs_output,
 )
 
@@ -262,3 +271,287 @@ def test_discover_open_tabs_and_error_propagation() -> None:
     )
     with pytest.raises(AppleScriptPermissionError):
         discover_open_tabs(denied_runner)
+
+
+def _utc(hour: int = 10, minute: int = 0) -> datetime:
+    return datetime(2027, 1, 2, hour, minute, tzinfo=timezone.utc)
+
+
+def _active_record(
+    win_idx: int | str,
+    tab_idx: int | str,
+    title: str,
+    url: str,
+) -> str:
+    return FIELD_SEPARATOR.join([str(win_idx), str(tab_idx), title, url]) + "\n"
+
+
+def test_parse_active_tab_output_and_get_active_tab() -> None:
+    assert parse_active_tab_output("") is None
+    assert parse_active_tab_output("   \n") is None
+
+    title = 'PR, "Review" | Line 1\nLine 2'
+    tab = parse_active_tab_output(
+        _active_record(1, 3, title, "https://www.github.com/org/repo/pull/42")
+    )
+    assert tab == ChromeTabInfo(
+        window_index=1,
+        tab_index=3,
+        title=title,
+        url="https://www.github.com/org/repo/pull/42",
+        domain="github.com",
+        is_active=True,
+    )
+
+    for bad_raw in (
+        "1\x1f2\x1fOnlyThree",
+        "x\x1f2\x1fTitle\x1fhttps://example.com",
+        "0\x1f2\x1fTitle\x1fhttps://example.com",
+    ):
+        with pytest.raises(AppleScriptError):
+            parse_active_tab_output(bad_raw)
+
+    seen: dict[str, object] = {}
+
+    def _runner(cmd: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen["script"] = kwargs["input"]
+        return _completed(
+            cmd,
+            returncode=0,
+            stdout=_active_record(1, 2, "LeetCode", "https://leetcode.com/problems/"),
+        )
+
+    times = iter([10.0, 10.032])
+    fetched, duration_ms = get_active_tab(
+        AppleScriptRunner(
+            chrome_running_probe=lambda: True,
+            subprocess_runner=_runner,
+            monotonic_clock=lambda: next(times),
+        )
+    )
+    assert seen["script"] == GET_ACTIVE_CHROME_TAB_SCRIPT
+    assert fetched is not None and fetched.domain == "leetcode.com"
+    assert fetched.is_active is True
+    assert duration_ms == pytest.approx(32.0)
+
+    empty_tab, _ = get_active_tab(
+        AppleScriptRunner(
+            chrome_running_probe=lambda: True,
+            subprocess_runner=lambda cmd, **_kw: _completed(cmd, returncode=0, stdout="\n"),
+        )
+    )
+    assert empty_tab is None
+
+
+def test_active_tab_event_validation_and_format() -> None:
+    tab = ChromeTabInfo(1, 2, "Docs\nPage", "https://docs.python.org", "docs.python.org", True)
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    with pytest.raises(ValidationError):
+        ActiveTabEvent(tab=tab, occurred_at=datetime(2027, 1, 2, 10, 0), poll_duration_ms=5.0)
+    with pytest.raises(ValidationError):
+        ActiveTabEvent(
+            tab=tab,
+            occurred_at=datetime(2027, 1, 2, 10, 0, tzinfo=ist),
+            poll_duration_ms=5.0,
+        )
+    for bad_ms in (-0.1, math.nan, math.inf, True, False):
+        with pytest.raises(ValidationError):
+            ActiveTabEvent(
+                tab=tab,
+                occurred_at=_utc(),
+                poll_duration_ms=bad_ms,  # type: ignore[arg-type]
+            )
+
+    event = ActiveTabEvent(tab=tab, occurred_at=_utc(14, 5), poll_duration_ms=18.44)
+    formatted = format_active_tab_event(event)
+    assert "[1:2]" in formatted
+    assert "Docs Page" in formatted
+    assert "docs.python.org" in formatted
+    assert "(18.4 ms)" in formatted
+
+
+def test_poller_skips_when_chrome_background_and_deduplicates() -> None:
+    frontmost = False
+    current_stdout = _active_record(1, 1, "LeetCode", "https://leetcode.com/problems/1")
+    runner_calls = 0
+    events: list[ActiveTabEvent] = []
+
+    def _subprocess(cmd: Sequence[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal runner_calls
+        runner_calls += 1
+        return _completed(cmd, returncode=0, stdout=current_stdout)
+
+    runner = AppleScriptRunner(chrome_running_probe=lambda: True, subprocess_runner=_subprocess)
+    poller = ActiveTabPoller(
+        events.append,
+        runner=runner,
+        chrome_frontmost_probe=lambda: frontmost,
+        clock=lambda: _utc(15, 0),
+    )
+
+    # Background: never invokes osascript.
+    assert poller.poll_once() is None
+    assert runner_calls == 0
+
+    # Frontmost: emits first event, suppresses duplicate poll.
+    frontmost = True
+    ev1 = poller.poll_once()
+    assert ev1 is not None and ev1.tab.domain == "leetcode.com"
+    assert ev1.tab.is_active is True
+    assert ev1.occurred_at == _utc(15, 0)
+    assert poller.poll_once() is None
+    assert len(events) == 1
+
+    # URL change on same tab emits again.
+    current_stdout = _active_record(1, 1, "LeetCode 2", "https://leetcode.com/problems/2")
+    assert poller.poll_once() is not None
+    assert len(events) == 2
+
+    # Tab index switch emits again.
+    current_stdout = _active_record(1, 2, "GitHub", "https://github.com")
+    assert poller.poll_once() is not None
+    assert len(events) == 3
+
+    # Chrome goes to background -> resets dedup key so returning re-emits immediately.
+    frontmost = False
+    assert poller.poll_once() is None
+    frontmost = True
+    assert poller.poll_once() is not None
+    assert len(events) == 4
+
+
+def test_poller_emit_unchanged_and_zero_windows_reset() -> None:
+    current_stdout = _active_record(1, 1, "Docs", "https://docs.python.org")
+    events: list[ActiveTabEvent] = []
+    runner = AppleScriptRunner(
+        chrome_running_probe=lambda: True,
+        subprocess_runner=lambda cmd, **_kw: _completed(cmd, returncode=0, stdout=current_stdout),
+    )
+
+    always = ActiveTabPoller(
+        events.append,
+        runner=runner,
+        emit_unchanged=True,
+        chrome_frontmost_probe=lambda: True,
+        clock=lambda: _utc(15, 5),
+    )
+    assert always.poll_once() is not None
+    assert always.poll_once() is not None
+    assert len(events) == 2
+
+    events.clear()
+    dedup = ActiveTabPoller(
+        events.append,
+        runner=runner,
+        emit_unchanged=False,
+        chrome_frontmost_probe=lambda: True,
+        clock=lambda: _utc(15, 5),
+    )
+    assert dedup.poll_once() is not None
+    current_stdout = "\n"
+    assert dedup.poll_once() is None
+    current_stdout = _active_record(1, 1, "Docs", "https://docs.python.org")
+    assert dedup.poll_once() is not None
+    assert len(events) == 2
+
+
+def test_poller_routes_errors_to_on_error_without_raising() -> None:
+    errors: list[Exception] = []
+    events: list[ActiveTabEvent] = []
+    mode = "ok"
+
+    def _frontmost() -> bool:
+        if mode == "probe_error":
+            raise RuntimeError("workspace failure")
+        return True
+
+    def _subprocess(cmd: Sequence[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if mode == "denied":
+            return _completed(cmd, returncode=1, stderr="Not authorized to send Apple events (-1743)")
+        return _completed(
+            cmd, returncode=0, stdout=_active_record(1, 1, "GitHub", "https://github.com")
+        )
+
+    runner = AppleScriptRunner(
+        chrome_running_probe=lambda: mode != "closed",
+        subprocess_runner=_subprocess,
+    )
+
+    def _on_tab(ev: ActiveTabEvent) -> None:
+        if mode == "callback_error":
+            raise ValueError("consumer boom")
+        events.append(ev)
+
+    poller = ActiveTabPoller(
+        _on_tab,
+        runner=runner,
+        chrome_frontmost_probe=_frontmost,
+        on_error=errors.append,
+        clock=lambda: _utc(15, 10),
+    )
+
+    assert poller.poll_once() is not None
+
+    mode = "closed"
+    assert poller.poll_once() is None
+    assert isinstance(errors[-1], ChromeNotRunningError)
+
+    mode = "denied"
+    assert poller.poll_once() is None
+    assert isinstance(errors[-1], AppleScriptPermissionError)
+
+    mode = "probe_error"
+    assert poller.poll_once() is None
+    assert isinstance(errors[-1], RuntimeError)
+
+    # Error reset the dedup key, so recovering re-emits even for the same tab.
+    mode = "ok"
+    assert poller.poll_once() is not None
+    assert len(events) == 2
+
+    # Callback error on new tab is caught and routed to on_error.
+    mode = "callback_error"
+    poller._last_key = None
+    assert poller.poll_once() is None
+    assert isinstance(errors[-1], ValueError)
+
+
+def test_poller_validation_idempotency_and_background_thread() -> None:
+    for bad_interval in (0, -0.5, True, math.inf, math.nan):
+        with pytest.raises(ValidationError):
+            ActiveTabPoller(lambda _e: None, poll_interval_sec=bad_interval)  # type: ignore[arg-type]
+
+    seen = threading.Event()
+    events: list[ActiveTabEvent] = []
+    runner = AppleScriptRunner(
+        chrome_running_probe=lambda: True,
+        subprocess_runner=lambda cmd, **_kw: _completed(
+            cmd, returncode=0, stdout=_active_record(1, 1, "LeetCode", "https://leetcode.com")
+        ),
+    )
+
+    def _on_tab(ev: ActiveTabEvent) -> None:
+        events.append(ev)
+        seen.set()
+
+    poller = ActiveTabPoller(
+        _on_tab,
+        runner=runner,
+        poll_interval_sec=0.01,
+        chrome_frontmost_probe=lambda: True,
+        clock=lambda: _utc(15, 15),
+    )
+    assert not poller.is_running
+    poller.stop()  # safe before start
+
+    with poller:
+        assert poller.is_running
+        first_thread = poller._thread
+        poller.start()  # idempotent
+        assert poller._thread is first_thread
+        assert seen.wait(timeout=2.0)
+
+    assert not poller.is_running
+    poller.stop()  # idempotent
+    assert len(events) == 1
